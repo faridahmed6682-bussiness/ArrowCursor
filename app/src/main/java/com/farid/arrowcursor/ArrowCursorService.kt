@@ -699,8 +699,23 @@ class ArrowCursorService : AccessibilityService() {
     // the rule the user set.
     private val snapRunnable = Runnable { snapToNearestButton() }
 
+    private fun isAtScreenEdge(): Boolean {
+        val view = overlayView ?: return false
+        val w = if (view.width > 0) view.width.toFloat() else realScreenSize().first
+        val h = if (view.height > 0) view.height.toFloat() else realScreenSize().second
+        val edgeTol = 6f
+        return view.cursorX <= edgeTol ||
+            view.cursorX >= w - edgeTol ||
+            view.cursorY <= edgeTol ||
+            view.cursorY >= h - edgeTol
+    }
+
     private fun scheduleSnap() {
         if (!settings.snapToButton) return
+        if (isAtScreenEdge()) {
+            cancelSnap()
+            return
+        }
         gestureHandler.removeCallbacks(snapRunnable)
         gestureHandler.postDelayed(snapRunnable, settings.snapDelayMs.toLong())
     }
@@ -857,8 +872,9 @@ class ArrowCursorService : AccessibilityService() {
         gestureHandler.removeCallbacks(restoreHandleRunnable)
         val hadHandle = handleAdded
         if (hadHandle) removePointerHandle()
+        val needRestore = hadHandle || (::settings.isInitialized && settings.cursorEnabled)
         val doDispatch = {
-            if (hadHandle) {
+            if (needRestore) {
                 val callback = object : AccessibilityService.GestureResultCallback() {
                     override fun onCompleted(gestureDescription: GestureDescription?) {
                         restoreHandleDelayed(restoreAfterMs)
@@ -879,6 +895,9 @@ class ArrowCursorService : AccessibilityService() {
             restoreHandleDelayed(60 + restoreAfterMs + 800)
         } else {
             doDispatch()
+            if (needRestore) {
+                restoreHandleDelayed(restoreAfterMs + 800)
+            }
         }
     }
 
