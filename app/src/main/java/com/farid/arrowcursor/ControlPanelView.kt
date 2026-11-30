@@ -1,5 +1,6 @@
 package com.farid.arrowcursor
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.os.Handler
@@ -83,6 +84,7 @@ class ControlPanelView(
             textSize = 16f
             setBackgroundColor(Color.TRANSPARENT)
             setTextColor(Color.LTGRAY)
+            @SuppressLint("ClickableViewAccessibility")
             setOnTouchListener { _, event -> handleDrag(event) }
         }
         val collapse = Button(context).apply {
@@ -144,6 +146,7 @@ class ControlPanelView(
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun arrowButton(label: String, dx: Float, dy: Float): Button {
         return Button(context).apply {
             text = label
@@ -172,6 +175,7 @@ class ControlPanelView(
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun scrollButton(label: String, direction: Float): Button {
         return Button(context).apply {
             text = label
@@ -240,7 +244,11 @@ class ControlPanelView(
                 // Gravity is BOTTOM|END: x grows leftwards, y grows upwards.
                 params.x = dragStartX - (event.rawX - dragStartRawX).toInt()
                 params.y = dragStartY - (event.rawY - dragStartRawY).toInt()
-                wm.updateViewLayout(this, params)
+                try {
+                    wm.updateViewLayout(this, params)
+                } catch (_: IllegalArgumentException) {
+                    // Panel was already removed.
+                }
                 return true
             }
             else -> return false

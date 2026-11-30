@@ -7,6 +7,7 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 
 /**
@@ -58,6 +59,10 @@ class HelpOverlayView(context: Context) : FrameLayout(context) {
             "F9 / Ctrl+Shift+M" to context.getString(R.string.keymap_toggle_cursor),
         )
 
+        val listContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
         for ((key, desc) in entries) {
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -86,8 +91,18 @@ class HelpOverlayView(context: Context) : FrameLayout(context) {
             }
             row.addView(keyTv)
             row.addView(descTv)
-            card.addView(row)
+            listContainer.addView(row)
         }
+
+        val scrollView = ScrollView(context).apply {
+            addView(listContainer)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            )
+        }
+        card.addView(scrollView)
 
         val footer = TextView(context).apply {
             text = context.getString(R.string.help_overlay_footer)

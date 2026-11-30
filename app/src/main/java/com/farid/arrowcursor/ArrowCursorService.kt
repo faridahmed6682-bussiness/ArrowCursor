@@ -1,5 +1,6 @@
 package com.farid.arrowcursor
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.app.NotificationChannel
@@ -10,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.os.Build
@@ -26,6 +28,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import java.lang.ref.WeakReference
 
 class ArrowCursorService : AccessibilityService() {
 
@@ -109,7 +112,7 @@ class ArrowCursorService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        instance = this
+        instanceRef = WeakReference(this)
         settings = CursorSettings(this)
         settings.registerListener(prefsListener)
         ContextCompat.registerReceiver(
@@ -472,13 +475,12 @@ class ArrowCursorService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        if (instance === this) instance = null
+        if (instanceRef?.get() === this) instanceRef = null
         clearKeyState()
         cancelDragMode()
         dismissHintMode()
         hideHelpOverlay()
-        gestureHandler.removeCallbacks(snapRunnable)
-        gestureHandler.removeCallbacks(restoreHandleRunnable)
+        gestureHandler.removeCallbacksAndMessages(null)
         removeOverlayView()
         removeControlPanel()
         removePointerHandle()
@@ -508,11 +510,12 @@ class ArrowCursorService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        if (instance === this) instance = null
+        if (instanceRef?.get() === this) instanceRef = null
         clearKeyState()
         cancelDragMode()
         dismissHintMode()
         hideHelpOverlay()
+        gestureHandler.removeCallbacksAndMessages(null)
         removeOverlayView()
         removeControlPanel()
         removePointerHandle()
@@ -778,14 +781,17 @@ class ArrowCursorService : AccessibilityService() {
         val bounds = android.graphics.Rect()
         node.getBoundsInScreen(bounds)
         if (!bounds.contains(x, y)) return null
-        // Deepest clickable node wins: check children first.
-        for (i in 0 until node.childCount) {
+        // Deepest and top-most (highest child index) visible clickable node wins.
+        for (i in (node.childCount - 1) downTo 0) {
             val child = node.getChild(i) ?: continue
             val found = findClickableNodeAt(child, x, y)
-            if (found != null) return found
+            if (found != null) {
+                if (found !== child) child.recycle()
+                return found
+            }
             child.recycle()
         }
-        return if (node.isClickable) node else null
+        return if (node.isClickable && node.isVisibleToUser && node.isEnabled) node else null
     }
 
     /**
@@ -853,7 +859,7 @@ class ArrowCursorService : AccessibilityService() {
         val x = pointerScreenX()
         val y = pointerScreenY()
         if (scrollNodeAt(x, y, forward = direction < 0f)) return
-        val distance = resources.displayMetrics.heightPixels * 0.4f * direction
+        val distance = realScreenSize().second * 0.4f * direction
         performSwipe(0f, distance)
     }
 
@@ -865,14 +871,15 @@ class ArrowCursorService : AccessibilityService() {
      */
     private fun scrollToEdge(forward: Boolean, remaining: Int = 25) {
         if (remaining <= 0) return
+        if (!::settings.isInitialized || !settings.cursorEnabled) return
         // Same as performScroll: scrolling cancels a pending snap.
         cancelSnap()
         val x = pointerScreenX()
         val y = pointerScreenY()
         if (scrollNodeAt(x, y, forward)) {
             gestureHandler.postDelayed({ scrollToEdge(forward, remaining - 1) }, 90)
-        } else {
-            val distance = resources.displayMetrics.heightPixels * 1.2f *
+        } else if (remaining == 25) {
+            val distance = realScreenSize().second * 1.2f *
                 if (forward) -1f else 1f
             performSwipe(0f, distance)
         }
@@ -924,30 +931,31 @@ class ArrowCursorService : AccessibilityService() {
         val pageAction: Int
         val dirAction: Int
         val genericAction: Int
+        val supportsPageActions = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
         if (horizontal) {
             if (forward) {
-                pageAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_RIGHT.id
+                pageAction = if (supportsPageActions) AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_RIGHT.id else 0
                 dirAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
                 genericAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
             } else {
-                pageAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_LEFT.id
+                pageAction = if (supportsPageActions) AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_LEFT.id else 0
                 dirAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id
                 genericAction = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
             }
         } else {
             if (forward) {
-                pageAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_DOWN.id
+                pageAction = if (supportsPageActions) AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_DOWN.id else 0
                 dirAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
                 genericAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
             } else {
-                pageAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_UP.id
+                pageAction = if (supportsPageActions) AccessibilityNodeInfo.AccessibilityAction.ACTION_PAGE_UP.id else 0
                 dirAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id
                 genericAction = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
             }
         }
         var ok = false
         for (node in candidates) {
-            if (node.performAction(pageAction)) { ok = true; break }
+            if (pageAction != 0 && node.performAction(pageAction)) { ok = true; break }
             if (node.performAction(dirAction)) { ok = true; break }
             if (!horizontal || isHorizontallyScrollable(node)) {
                 if (node.performAction(genericAction)) { ok = true; break }
@@ -1119,7 +1127,11 @@ class ArrowCursorService : AccessibilityService() {
             swipeOpenDrawer()
         } else {
             performGlobalAction(GLOBAL_ACTION_HOME)
-            gestureHandler.postDelayed({ swipeOpenDrawer() }, 350L)
+            gestureHandler.postDelayed({
+                if (::settings.isInitialized && settings.cursorEnabled) {
+                    swipeOpenDrawer()
+                }
+            }, 350L)
         }
     }
 
@@ -1170,14 +1182,18 @@ class ArrowCursorService : AccessibilityService() {
         val px = pointerScreenX().toInt()
         val py = pointerScreenY().toInt()
 
-        // 1. If the pointer is resting on a clickable non-editable button,
-        // click it directly (handles unlabeled web icon buttons too).
+        // 1. If the pointer is resting on a compact clickable button (not a huge container
+        // or a bad-keyword action), click it directly (handles unlabeled web icon buttons).
         val underPointer = findClickableNodeAt(root, px, py)
         if (underPointer != null) {
             val isEditableTarget = underPointer.isEditable ||
                 underPointer.inputType != 0 ||
                 (underPointer.className?.toString()?.contains("EditText") == true)
-            if (!isEditableTarget) {
+            val underBounds = android.graphics.Rect()
+            underPointer.getBoundsInScreen(underBounds)
+            val compactButton = underBounds.width() in 1..(160 * density).toInt() &&
+                underBounds.height() in 1..(100 * density).toInt()
+            if (!isEditableTarget && compactButton) {
                 val ok = clickNodeOrTap(underPointer)
                 if (underPointer !== root) underPointer.recycle()
                 root.recycle()
@@ -1212,6 +1228,19 @@ class ArrowCursorService : AccessibilityService() {
             "password", "visibility", "show", "hide",
         )
 
+        fun collectChildLabels(node: AccessibilityNodeInfo, depth: Int, texts: MutableList<String>, descs: MutableList<String>) {
+            if (depth > 2) return
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                if (!child.isClickable) {
+                    child.text?.toString()?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let { texts.add(it) }
+                    child.contentDescription?.toString()?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let { descs.add(it) }
+                    collectChildLabels(child, depth + 1, texts, descs)
+                }
+                child.recycle()
+            }
+        }
+
         fun walk(node: AccessibilityNodeInfo) {
             val bounds = android.graphics.Rect()
             node.getBoundsInScreen(bounds)
@@ -1222,8 +1251,15 @@ class ArrowCursorService : AccessibilityService() {
             if (!editable && node.isClickable && node.isEnabled && node.isVisibleToUser &&
                 bounds.width() > 0 && bounds.height() > 0
             ) {
-                val text = node.text?.toString()?.trim()?.lowercase() ?: ""
-                val desc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
+                val ownText = node.text?.toString()?.trim()?.lowercase() ?: ""
+                val ownDesc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
+                val childTexts = ArrayList<String>()
+                val childDescs = ArrayList<String>()
+                if (ownText.isEmpty() && ownDesc.isEmpty()) {
+                    collectChildLabels(node, 0, childTexts, childDescs)
+                }
+                val text = if (ownText.isNotEmpty()) ownText else childTexts.joinToString(" ")
+                val desc = if (ownDesc.isNotEmpty()) ownDesc else childDescs.joinToString(" ")
                 val resId = node.viewIdResourceName?.substringAfterLast('/')?.lowercase() ?: ""
                 val combined = "$text $desc $resId"
                 val hasBad = badKeywords.any { combined.contains(it) }
@@ -1304,7 +1340,11 @@ class ArrowCursorService : AccessibilityService() {
     }
 
     private fun sendKeyTest(name: String) {
-        sendBroadcast(Intent(ACTION_KEY_TEST).putExtra(EXTRA_KEY_NAME, name))
+        sendBroadcast(
+            Intent(ACTION_KEY_TEST)
+                .setPackage(packageName)
+                .putExtra(EXTRA_KEY_NAME, name),
+        )
     }
 
     private fun applySettingsToOverlay() {
@@ -1327,8 +1367,12 @@ class ArrowCursorService : AccessibilityService() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         )
-        wm.addView(view, params)
-        overlayAdded = true
+        try {
+            wm.addView(view, params)
+            overlayAdded = true
+        } catch (_: Exception) {
+            // Window token not ready.
+        }
     }
 
     private fun removeOverlayView() {
@@ -1352,7 +1396,7 @@ class ArrowCursorService : AccessibilityService() {
             if (settings.showControlPanel) addControlPanel() else removeControlPanel()
         } else {
             clearKeyState()
-            cancelDragMode()
+            stopDragMode(silent = true)
             dismissHintMode()
             hideHelpOverlay()
             removeOverlayView()
@@ -1423,7 +1467,7 @@ class ArrowCursorService : AccessibilityService() {
         // 5. Hint Number Mode (Alt+F).
         if (altHeld && !shiftHeld && !ctrlHeld && keyCode == KeyEvent.KEYCODE_F && !typing) {
             if (repeatCount == 0) {
-                cancelDragMode()
+                stopDragMode(silent = true)
                 startHintMode()
             }
             return true
@@ -1595,7 +1639,7 @@ class ArrowCursorService : AccessibilityService() {
         dispatchGesture(gesture, dragStrokeCallback, gestureHandler)
     }
 
-    private fun stopDragMode() {
+    private fun stopDragMode(silent: Boolean = false) {
         if (!isDragging) return
         isDragging = false
         overlayView?.isDragging = false
@@ -1604,7 +1648,9 @@ class ArrowCursorService : AccessibilityService() {
         } else {
             finishDragStroke()
         }
-        android.widget.Toast.makeText(this, getString(R.string.drag_ended), android.widget.Toast.LENGTH_SHORT).show()
+        if (!silent) {
+            android.widget.Toast.makeText(this, getString(R.string.drag_ended), android.widget.Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun finishDragStroke() {
@@ -1746,9 +1792,13 @@ class ArrowCursorService : AccessibilityService() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         )
-        wm.addView(view, params)
-        hintOverlayView = view
-        hintOverlayAdded = true
+        try {
+            wm.addView(view, params)
+            hintOverlayView = view
+            hintOverlayAdded = true
+        } catch (_: Exception) {
+            dismissHintMode()
+        }
     }
 
     private fun handleHintKey(keyCode: Int, altHeld: Boolean) {
@@ -1853,9 +1903,13 @@ class ArrowCursorService : AccessibilityService() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         )
-        wm.addView(view, params)
-        helpOverlayView = view
-        helpOverlayAdded = true
+        try {
+            wm.addView(view, params)
+            helpOverlayView = view
+            helpOverlayAdded = true
+        } catch (_: Exception) {
+            // Window token not ready.
+        }
     }
 
     private fun hideHelpOverlay() {
@@ -1898,9 +1952,13 @@ class ArrowCursorService : AccessibilityService() {
             y = (120 * density).toInt()
         }
         panel.bindParams(params)
-        wm.addView(panel, params)
-        controlPanelView = panel
-        panelAdded = true
+        try {
+            wm.addView(panel, params)
+            controlPanelView = panel
+            panelAdded = true
+        } catch (_: Exception) {
+            panel.release()
+        }
     }
 
     private fun removeControlPanel() {
@@ -1927,9 +1985,15 @@ class ArrowCursorService : AccessibilityService() {
         val wm = windowManager ?: return
         val density = resources.displayMetrics.density
         val size = (72 * density).toInt()
-        val handle = View(this).apply {
-            setOnTouchListener { _, event ->
-                handlePointerTouch(event)
+        val handle = object : View(this) {
+            override fun performClick(): Boolean {
+                super.performClick()
+                this@ArrowCursorService.performClick()
+                return true
+            }
+        }.apply {
+            setOnTouchListener { view, event ->
+                handlePointerTouch(view, event)
                 true
             }
         }
@@ -1944,11 +2008,15 @@ class ArrowCursorService : AccessibilityService() {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
         }
-        wm.addView(handle, params)
-        pointerHandleView = handle
-        handleParams = params
-        handleAdded = true
-        updateHandlePosition()
+        try {
+            wm.addView(handle, params)
+            pointerHandleView = handle
+            handleParams = params
+            handleAdded = true
+            updateHandlePosition()
+        } catch (_: Exception) {
+            // Window token not ready.
+        }
     }
 
     private fun removePointerHandle() {
@@ -1985,7 +2053,7 @@ class ArrowCursorService : AccessibilityService() {
         }
     }
 
-    private fun handlePointerTouch(event: MotionEvent) {
+    private fun handlePointerTouch(view: View, event: MotionEvent) {
         when (event.action) {
             MotionEvent.ACTION_DOWN -> {
                 dragDownX = event.rawX
@@ -2009,7 +2077,7 @@ class ArrowCursorService : AccessibilityService() {
                 val distance = kotlin.math.sqrt(dx * dx + dy * dy)
                 val velocity = distance / duration * 1000f
                 when {
-                    distance < 30f && duration < 300L -> performClick()
+                    distance < 30f && duration < 300L -> view.performClick()
                     velocity > 1000f && duration < 350L && distance > 120f -> {
                         // Fast flick: scroll, pointer stays where it was.
                         moveCursorToScreen(dragStartCursorX, dragStartCursorY)
@@ -2028,15 +2096,22 @@ class ArrowCursorService : AccessibilityService() {
     }
 
     private fun showNotification() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.notification_title),
-                NotificationManager.IMPORTANCE_LOW,
-            )
-            val notificationManager =
-                getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            notificationManager.createNotificationChannel(channel)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.notification_title),
+            NotificationManager.IMPORTANCE_LOW,
+        )
+        val notificationManager =
+            getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager.createNotificationChannel(channel)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
         }
 
         val enabled = if (::settings.isInitialized) settings.cursorEnabled else false
@@ -2076,19 +2151,27 @@ class ArrowCursorService : AccessibilityService() {
                 ),
             )
             .build()
-        NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification)
+        try {
+            NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+            // Permission denied by user.
+        }
     }
 
     companion object {
         @Volatile
-        private var instance: ArrowCursorService? = null
+        private var instanceRef: WeakReference<ArrowCursorService>? = null
+
+        fun refreshNotification() {
+            instanceRef?.get()?.showNotification()
+        }
 
         fun triggerSendFromIme(allowAnyPosition: Boolean): Boolean {
-            return instance?.performSend(allowAnyPosition) ?: false
+            return instanceRef?.get()?.performSend(allowAnyPosition) ?: false
         }
 
         fun triggerClickAtPointer(): Boolean {
-            val svc = instance ?: return false
+            val svc = instanceRef?.get() ?: return false
             svc.performClick()
             return true
         }
@@ -2101,7 +2184,7 @@ class ArrowCursorService : AccessibilityService() {
             altHeld: Boolean,
             typing: Boolean,
         ): Boolean {
-            return instance?.handleGlobalShortcut(
+            return instanceRef?.get()?.handleGlobalShortcut(
                 keyCode, repeatCount, ctrlHeld, shiftHeld, altHeld, typing,
             ) ?: false
         }

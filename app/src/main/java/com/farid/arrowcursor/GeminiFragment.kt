@@ -18,7 +18,11 @@ class GeminiFragment : Fragment(R.layout.fragment_gemini), GeminiAssistant.Tools
 
     private lateinit var assistant: GeminiAssistant
     private val history = mutableListOf<Pair<String, String>>()
+    private val displayedMessages = mutableListOf<ChatAdapter.Message>()
     private lateinit var adapter: ChatAdapter
+    private var recyclerChat: RecyclerView? = null
+    private var buttonSend: Button? = null
+    private var isSending = false
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
@@ -26,15 +30,18 @@ class GeminiFragment : Fragment(R.layout.fragment_gemini), GeminiAssistant.Tools
         assistant = GeminiAssistant(requireContext(), this)
         adapter = ChatAdapter()
 
-        val recyclerChat: RecyclerView = view.findViewById(R.id.recycler_chat)
-        recyclerChat.adapter = adapter
-        recyclerChat.layoutManager = LinearLayoutManager(requireContext())
+        val rv: RecyclerView = view.findViewById(R.id.recycler_chat)
+        recyclerChat = rv
+        rv.adapter = adapter
+        rv.layoutManager = LinearLayoutManager(requireContext())
 
         val editApiKey: EditText = view.findViewById(R.id.edit_api_key)
         val buttonSaveKey: Button = view.findViewById(R.id.button_save_key)
         val textKeyStatus: TextView = view.findViewById(R.id.text_key_status)
         val editMessage: EditText = view.findViewById(R.id.edit_message)
-        val buttonSend: Button = view.findViewById(R.id.button_send)
+        val sendBtn: Button = view.findViewById(R.id.button_send)
+        buttonSend = sendBtn
+        sendBtn.isEnabled = !isSending
 
         textKeyStatus.text = if (KeyStore.hasApiKey(requireContext())) {
             getString(R.string.key_saved)
@@ -42,8 +49,14 @@ class GeminiFragment : Fragment(R.layout.fragment_gemini), GeminiAssistant.Tools
             getString(R.string.key_not_saved)
         }
 
-        if (adapter.itemCount == 0) {
-            adapter.addMessage(ChatAdapter.Message(getString(R.string.gemini_welcome), false))
+        if (displayedMessages.isEmpty()) {
+            displayedMessages.add(ChatAdapter.Message(getString(R.string.gemini_welcome), false))
+        }
+        for (m in displayedMessages) {
+            adapter.addMessage(m)
+        }
+        if (adapter.itemCount > 0) {
+            rv.scrollToPosition(adapter.itemCount - 1)
         }
 
         buttonSaveKey.setOnClickListener {
@@ -61,74 +74,114 @@ class GeminiFragment : Fragment(R.layout.fragment_gemini), GeminiAssistant.Tools
             }
         }
 
-        buttonSend.setOnClickListener {
+        sendBtn.setOnClickListener {
+            if (isSending) return@setOnClickListener
             val text = editMessage.text.toString().trim()
             if (text.isBlank()) {
                 return@setOnClickListener
             }
-            adapter.addMessage(ChatAdapter.Message(text, true))
+            isSending = true
+            sendBtn.isEnabled = false
+
+            val userMsg = ChatAdapter.Message(text, true)
+            displayedMessages.add(userMsg)
+            adapter.addMessage(userMsg)
             editMessage.setText("")
-            recyclerChat.scrollToPosition(adapter.itemCount - 1)
-            adapter.addMessage(
-                ChatAdapter.Message(getString(R.string.gemini_thinking), false)
-            )
-            recyclerChat.scrollToPosition(adapter.itemCount - 1)
+            rv.scrollToPosition(adapter.itemCount - 1)
+
+            val thinkingMsg = ChatAdapter.Message(getString(R.string.gemini_thinking), false)
+            displayedMessages.add(thinkingMsg)
+            adapter.addMessage(thinkingMsg)
+            rv.scrollToPosition(adapter.itemCount - 1)
+
             assistant.sendMessage(text, history.toList(), object : GeminiAssistant.Callback {
                 override fun onResult(result: String) {
-                    adapter.removeLastMessage()
-                    adapter.addMessage(ChatAdapter.Message(result, false))
-                    recyclerChat.scrollToPosition(adapter.itemCount - 1)
+                    isSending = false
+                    if (displayedMessages.isNotEmpty() && !displayedMessages.last().isUser) {
+                        displayedMessages.removeAt(displayedMessages.size - 1)
+                    }
+                    val replyMsg = ChatAdapter.Message(result, false)
+                    displayedMessages.add(replyMsg)
                     history.add(text to result)
+                    if (!isAdded || this@GeminiFragment.view == null) return
+                    buttonSend?.isEnabled = true
+                    adapter.removeLastMessage()
+                    adapter.addMessage(replyMsg)
+                    recyclerChat?.scrollToPosition(adapter.itemCount - 1)
                 }
 
                 override fun onError(message: String) {
+                    isSending = false
+                    if (displayedMessages.isNotEmpty() && !displayedMessages.last().isUser) {
+                        displayedMessages.removeAt(displayedMessages.size - 1)
+                    }
+                    val errMsg = ChatAdapter.Message(message, false)
+                    displayedMessages.add(errMsg)
+                    if (!isAdded || this@GeminiFragment.view == null) return
+                    buttonSend?.isEnabled = true
                     adapter.removeLastMessage()
-                    adapter.addMessage(ChatAdapter.Message(message, false))
-                    recyclerChat.scrollToPosition(adapter.itemCount - 1)
+                    adapter.addMessage(errMsg)
+                    recyclerChat?.scrollToPosition(adapter.itemCount - 1)
                 }
             })
         }
     }
 
-    // GeminiAssistant.Tools
+    override fun onDestroyView() {
+        recyclerChat = null
+        buttonSend = null
+        super.onDestroyView()
+    }
+
+    private fun appContextOrNull() = context?.applicationContext
+
+    // GeminiAssistant.Tools (executed on a background thread by GeminiAssistant)
 
     override fun setCursorEnabled(enabled: Boolean): String {
-        CursorSettings(requireContext()).cursorEnabled = enabled
-        return getString(R.string.gemini_tool_done)
+        val ctx = appContextOrNull() ?: return "Done."
+        CursorSettings(ctx).cursorEnabled = enabled
+        return LanguageHelper.wrapContext(ctx).getString(R.string.gemini_tool_done)
     }
 
     override fun setCursorSpeed(px: Int): String {
+        val ctx = appContextOrNull() ?: return "Done."
         val v = px.coerceIn(8, 64)
-        CursorSettings(requireContext()).speedPx = v
-        return getString(R.string.gemini_tool_done)
+        CursorSettings(ctx).speedPx = v
+        return LanguageHelper.wrapContext(ctx).getString(R.string.gemini_tool_done)
     }
 
     override fun setClickKey(key: String): String {
+        val ctx = appContextOrNull() ?: return "Done."
         if (key in listOf("space", "enter", "both")) {
-            CursorSettings(requireContext()).clickKey = key
+            CursorSettings(ctx).clickKey = key
         }
-        return getString(R.string.gemini_tool_done)
+        return LanguageHelper.wrapContext(ctx).getString(R.string.gemini_tool_done)
     }
 
     override fun setAutoPause(enabled: Boolean): String {
-        CursorSettings(requireContext()).autoPause = enabled
-        return getString(R.string.gemini_tool_done)
+        val ctx = appContextOrNull() ?: return "Done."
+        CursorSettings(ctx).autoPause = enabled
+        return LanguageHelper.wrapContext(ctx).getString(R.string.gemini_tool_done)
     }
 
     override fun openAccessibilitySettings(): String {
+        val ctx = appContextOrNull() ?: return "Done."
         Handler(Looper.getMainLooper()).post {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(intent)
         }
-        return getString(R.string.gemini_tool_done)
+        return LanguageHelper.wrapContext(ctx).getString(R.string.gemini_tool_done)
     }
 
     override fun getStatus(): String {
-        val s = CursorSettings(requireContext())
+        val ctx = appContextOrNull() ?: return "unavailable"
+        val s = CursorSettings(ctx)
         val enabledServices = Settings.Secure.getString(
-            requireContext().contentResolver,
+            ctx.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         )
-        val serviceName = ComponentName(requireContext(), ArrowCursorService::class.java)
+        val serviceName = ComponentName(ctx, ArrowCursorService::class.java)
             .flattenToString()
         val svcOn = enabledServices?.contains(serviceName) == true
         return "service=$svcOn, cursor=${s.cursorEnabled}, speed=${s.speedPx}px, clickKey=${s.clickKey}, autoPause=${s.autoPause}"

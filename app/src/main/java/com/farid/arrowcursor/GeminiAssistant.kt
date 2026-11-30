@@ -9,7 +9,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
-class GeminiAssistant(private val context: Context, private val tools: Tools) {
+class GeminiAssistant(context: Context, private val tools: Tools) {
+
+    private val context: Context = LanguageHelper.wrapContext(context.applicationContext)
 
     interface Tools {
         fun setCursorEnabled(enabled: Boolean): String

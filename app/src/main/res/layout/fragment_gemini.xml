@@ -52,6 +52,7 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:hint="@string/gemini_message_hint"
+            android:importantForAutofill="no"
             android:inputType="textMultiLine" />
 
         <Button

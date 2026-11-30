@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.res.Resources
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.view.View
@@ -46,6 +47,9 @@ class CursorOverlayView(context: Context) : View(context) {
         strokeWidth = 3f * Resources.getSystem().displayMetrics.density
     }
 
+    private val pointerPath = Path()
+    private val pointerMatrix = Matrix()
+
     init {
         setBackgroundColor(Color.TRANSPARENT)
         val metrics = Resources.getSystem().displayMetrics
@@ -81,25 +85,22 @@ class CursorOverlayView(context: Context) : View(context) {
             canvas.drawCircle(cursorX, cursorY, radius, dragRingPaint)
         }
         val scale = cursorSizeDp / 28f
-        val path = Path().apply {
-            moveTo(0f, 0f)
-            lineTo(0f, 28f)
-            lineTo(6f, 21.5f)
-            lineTo(9.5f, 29f)
-            lineTo(12f, 27.8f)
-            lineTo(8.8f, 20.2f)
-            lineTo(15.5f, 20.2f)
-            close()
-        }
+        pointerPath.reset()
+        pointerPath.moveTo(0f, 0f)
+        pointerPath.lineTo(0f, 28f)
+        pointerPath.lineTo(6f, 21.5f)
+        pointerPath.lineTo(9.5f, 29f)
+        pointerPath.lineTo(12f, 27.8f)
+        pointerPath.lineTo(8.8f, 20.2f)
+        pointerPath.lineTo(15.5f, 20.2f)
+        pointerPath.close()
         // Scale the 20x28 box to the requested size, then translate to the cursor position.
-        path.transform(
-            android.graphics.Matrix().apply {
-                setScale(scale, scale)
-                postTranslate(cursorX, cursorY)
-            },
-        )
+        pointerMatrix.reset()
+        pointerMatrix.setScale(scale, scale)
+        pointerMatrix.postTranslate(cursorX, cursorY)
+        pointerPath.transform(pointerMatrix)
         fillPaint.color = cursorColor
-        canvas.drawPath(path, fillPaint)
-        canvas.drawPath(path, outlinePaint)
+        canvas.drawPath(pointerPath, fillPaint)
+        canvas.drawPath(pointerPath, outlinePaint)
     }
 }

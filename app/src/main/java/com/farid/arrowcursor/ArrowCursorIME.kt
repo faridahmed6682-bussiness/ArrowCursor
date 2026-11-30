@@ -774,6 +774,7 @@ class ArrowCursorIME : InputMethodService() {
     private fun sendKeyTest(name: String) {
         sendBroadcast(
             android.content.Intent(ArrowCursorService.ACTION_KEY_TEST)
+                .setPackage(packageName)
                 .putExtra(ArrowCursorService.EXTRA_KEY_NAME, name),
         )
     }
@@ -881,8 +882,13 @@ class ArrowCursorIME : InputMethodService() {
                 ic.commitText("ঔ", 1)
             }
             value in POST_KARS && prev == HASANT -> {
-                ic.deleteSurroundingText(1, 0)
-                ic.commitText(KAR_TO_VOWEL[value]!!, 1)
+                val vowel = KAR_TO_VOWEL[value]
+                if (vowel != null) {
+                    ic.deleteSurroundingText(1, 0)
+                    ic.commitText(vowel, 1)
+                } else {
+                    ic.commitText(value, 1)
+                }
             }
             else -> {
                 ic.commitText(value, 1)
@@ -909,9 +915,10 @@ class ArrowCursorIME : InputMethodService() {
         val ic = currentInputConnection ?: return
         if (wasAfterHasant) {
             val prev = ic.getTextBeforeCursor(1, 0)?.toString()
-            if (prev == HASANT) {
+            val vowel = KAR_TO_VOWEL[held]
+            if (prev == HASANT && vowel != null) {
                 ic.deleteSurroundingText(1, 0)
-                ic.commitText(KAR_TO_VOWEL[held]!!, 1)
+                ic.commitText(vowel, 1)
                 return
             }
         }

@@ -51,6 +51,8 @@ class HintOverlayView(context: Context) : View(context) {
         typeface = Typeface.DEFAULT_BOLD
         textAlign = Paint.Align.CENTER
     }
+    private val badgeRect = RectF()
+    private val pillRect = RectF()
 
     fun setHints(items: List<HintBadge>, prefix: String, prompt: String) {
         badges = items
@@ -78,19 +80,19 @@ class HintOverlayView(context: Context) : View(context) {
                 .coerceIn(2f * density, (width - badgeW - 2f * density).coerceAtLeast(2f * density))
             val top = item.boundsInOverlay.top.toFloat()
                 .coerceIn(2f * density, (height - badgeH - 2f * density).coerceAtLeast(2f * density))
-            val rect = RectF(left, top, left + badgeW, top + badgeH)
+            badgeRect.set(left, top, left + badgeW, top + badgeH)
 
             badgeBgPaint.color = if (typedPrefix.isNotEmpty() && label == typedPrefix) {
                 Color.rgb(76, 175, 80)
             } else {
                 Color.rgb(255, 213, 79)
             }
-            canvas.drawRoundRect(rect, radius, radius, badgeBgPaint)
-            canvas.drawRoundRect(rect, radius, radius, badgeBorderPaint)
+            canvas.drawRoundRect(badgeRect, radius, radius, badgeBgPaint)
+            canvas.drawRoundRect(badgeRect, radius, radius, badgeBorderPaint)
             canvas.drawText(
                 label,
-                rect.centerX(),
-                rect.centerY() + textOffsetY,
+                badgeRect.centerX(),
+                badgeRect.centerY() + textOffsetY,
                 badgeTextPaint,
             )
         }
@@ -106,7 +108,7 @@ class HintOverlayView(context: Context) : View(context) {
             val pillH = 34f * density
             val pillLeft = (width - pillW) / 2f
             val pillTop = 12f * density
-            val pillRect = RectF(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+            pillRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
             val bfm = bannerTextPaint.fontMetrics
             val bOffsetY = -(bfm.ascent + bfm.descent) / 2f
             canvas.drawRoundRect(pillRect, 17f * density, 17f * density, bannerBgPaint)

@@ -29,8 +29,12 @@ class HomeFragment : Fragment(R.layout.fragment_home) {
             val keyName = intent?.getStringExtra(ArrowCursorService.EXTRA_KEY_NAME) ?: return
             keyCount++
             if (::textLastKey.isInitialized) {
-                textLastKey.text = getString(R.string.last_key_prefix) + " " + keyName +
-                    "  •  " + getString(R.string.keys_received, keyCount)
+                textLastKey.text = String.format(
+                    "%s %s  •  %s",
+                    getString(R.string.last_key_prefix),
+                    keyName,
+                    getString(R.string.keys_received, keyCount),
+                )
             }
         }
     }
@@ -45,9 +49,12 @@ class HomeFragment : Fragment(R.layout.fragment_home) {
         val textTestArea: TextView = view.findViewById(R.id.text_test_area)
         textLastKey = view.findViewById(R.id.text_last_key)
 
-        textChecklist.text = getString(R.string.checklist_step1) + "\n" +
-            getString(R.string.checklist_step2) + "\n" +
-            getString(R.string.checklist_step3)
+        textChecklist.text = String.format(
+            "%s\n%s\n%s",
+            getString(R.string.checklist_step1),
+            getString(R.string.checklist_step2),
+            getString(R.string.checklist_step3),
+        )
         textTestArea.text = getString(R.string.test_area_hint)
         textKeyFilter = view.findViewById(R.id.text_key_filter)
 
