@@ -117,6 +117,11 @@ class ArrowCursorService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instanceRef = WeakReference(this)
+        serviceInfo = serviceInfo?.apply {
+            flags = flags or
+                android.accessibilityservice.AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS or
+                android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        }
         settings = CursorSettings(this)
         settings.registerListener(prefsListener)
         ContextCompat.registerReceiver(
