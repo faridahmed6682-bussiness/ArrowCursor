@@ -80,6 +80,7 @@ class ArrowCursorService : AccessibilityService() {
     private val commandReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != ACTION_POINTER_COMMAND) return
+            if (!::settings.isInitialized || !settings.cursorEnabled) return
             when (intent.getStringExtra(EXTRA_COMMAND)) {
                 "move" -> moveCursor(
                     intent.getFloatExtra(EXTRA_DX, 0f),
@@ -1421,7 +1422,10 @@ class ArrowCursorService : AccessibilityService() {
 
         // 5. Hint Number Mode (Alt+F).
         if (altHeld && !shiftHeld && !ctrlHeld && keyCode == KeyEvent.KEYCODE_F && !typing) {
-            if (repeatCount == 0) startHintMode()
+            if (repeatCount == 0) {
+                cancelDragMode()
+                startHintMode()
+            }
             return true
         }
 

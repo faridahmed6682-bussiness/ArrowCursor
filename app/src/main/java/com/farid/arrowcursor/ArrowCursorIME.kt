@@ -215,6 +215,24 @@ class ArrowCursorIME : InputMethodService() {
             imeConsumedShortcutKeys.add(keyCode)
             return true
         }
+        if (!settings.cursorEnabled) {
+            // Cursor is OFF: keep Shift-tap from clicking and let non-Jatiya keys pass through.
+            shiftTapCandidate = false
+            if (language == "bn" && typing) {
+                val jatiya = jatiyaForKey(keyCode, event.isShiftPressed || shiftDown)
+                if (jatiya != null) {
+                    commitJatiya(jatiya)
+                    return true
+                }
+                if (keyCode == KeyEvent.KEYCODE_DEL && pendingPreKar != null) {
+                    pendingPreKar = null
+                    pendingPreKarAfterHasant = false
+                    return true
+                }
+                flushPendingPreKar()
+            }
+            return super.onKeyDown(keyCode, event)
+        }
         if ((event.isAltPressed || altDown) && !(event.isShiftPressed || shiftDown) &&
             keyCode == KeyEvent.KEYCODE_D && !typing
         ) {
@@ -639,7 +657,9 @@ class ArrowCursorIME : InputMethodService() {
                 // Shift+letter / Alt+Shift are untouched.
                 if (shiftTapCandidate) {
                     shiftTapCandidate = false
-                    sendCommand("click")
+                    if (settings.cursorEnabled) {
+                        sendCommand("click")
+                    }
                 }
                 return super.onKeyUp(keyCode, event)
             }
@@ -650,6 +670,9 @@ class ArrowCursorIME : InputMethodService() {
         }
         if (imeConsumedShortcutKeys.remove(keyCode)) {
             return true
+        }
+        if (!settings.cursorEnabled) {
+            return super.onKeyUp(keyCode, event)
         }
         return when (keyCode) {
             // Releasing an arrow stops the smooth glide on that axis.

@@ -53,7 +53,9 @@ class MainActivity : AppCompatActivity() {
                 else -> false
             }
         }
-        showFragment(HomeFragment())
+        if (savedInstanceState == null) {
+            showFragment(HomeFragment())
+        }
 
         if (Build.VERSION.SDK_INT >= 33) {
             if (ContextCompat.checkSelfPermission(
