@@ -22,6 +22,13 @@ class CursorOverlayView(context: Context) : View(context) {
             field = value
             invalidate()
         }
+    var isDragging: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -33,6 +40,12 @@ class CursorOverlayView(context: Context) : View(context) {
         strokeWidth = 2f
     }
 
+    private val dragRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.rgb(0, 229, 255)
+        strokeWidth = 3f * Resources.getSystem().displayMetrics.density
+    }
+
     init {
         setBackgroundColor(Color.TRANSPARENT)
         val metrics = Resources.getSystem().displayMetrics
@@ -40,24 +53,33 @@ class CursorOverlayView(context: Context) : View(context) {
         cursorY = metrics.heightPixels / 2f
     }
 
+    private fun boundsWidth(): Float {
+        return if (width > 0) width.toFloat() else Resources.getSystem().displayMetrics.widthPixels.toFloat()
+    }
+
+    private fun boundsHeight(): Float {
+        return if (height > 0) height.toFloat() else Resources.getSystem().displayMetrics.heightPixels.toFloat()
+    }
+
     fun moveBy(dx: Float, dy: Float) {
-        val metrics = Resources.getSystem().displayMetrics
-        val displayWidth = metrics.widthPixels.toFloat()
-        val displayHeight = metrics.heightPixels.toFloat()
-        cursorX = (cursorX + dx).coerceIn(0f, displayWidth)
-        cursorY = (cursorY + dy).coerceIn(0f, displayHeight)
+        cursorX = (cursorX + dx).coerceIn(0f, boundsWidth())
+        cursorY = (cursorY + dy).coerceIn(0f, boundsHeight())
         invalidate()
     }
 
     fun moveTo(x: Float, y: Float) {
-        val metrics = Resources.getSystem().displayMetrics
-        cursorX = x.coerceIn(0f, metrics.widthPixels.toFloat())
-        cursorY = y.coerceIn(0f, metrics.heightPixels.toFloat())
+        cursorX = x.coerceIn(0f, boundsWidth())
+        cursorY = y.coerceIn(0f, boundsHeight())
         invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (isDragging) {
+            val radius = (cursorSizeDp * 0.42f).coerceAtLeast(12f) *
+                resources.displayMetrics.density / 2f
+            canvas.drawCircle(cursorX, cursorY, radius, dragRingPaint)
+        }
         val scale = cursorSizeDp / 28f
         val path = Path().apply {
             moveTo(0f, 0f)

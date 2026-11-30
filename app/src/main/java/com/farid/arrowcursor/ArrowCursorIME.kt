@@ -78,6 +78,7 @@ class ArrowCursorIME : InputMethodService() {
     private var shiftDown = false
     private var altDown = false
     private var imeConsumedEnter = false
+    private val imeConsumedShortcutKeys = HashSet<Int>()
     // True while a Shift tap could still become a click: set on Shift
     // key-down, cleared if any other key is pressed while Shift is held
     // (Shift is then a modifier, not a tap) or on Shift key-up.
@@ -100,6 +101,7 @@ class ArrowCursorIME : InputMethodService() {
         pendingPreKar = null
         pendingPreKarAfterHasant = false
         imeConsumedEnter = false
+        imeConsumedShortcutKeys.clear()
     }
 
     override fun onFinishInput() {
@@ -113,6 +115,7 @@ class ArrowCursorIME : InputMethodService() {
         shiftDown = false
         altDown = false
         imeConsumedEnter = false
+        imeConsumedShortcutKeys.clear()
         shiftTapCandidate = false
         // Safety: if Space was held when the input session ended, its
         // key-up may never arrive — drop the pending long-press so it
@@ -200,13 +203,18 @@ class ArrowCursorIME : InputMethodService() {
         }
         val speed = settings.speedPx.toFloat()
         val typing = isTextFieldFocused()
-        // Alt+D opens the app drawer (user, 2026-11-28): on the home
-        // screen there is no key that opens it — Ctrl+Down only scrolls,
-        // and the launcher pager swallows it as a page change. Alt+D sends
-        // a deliberate upward swipe from the bottom of the screen, which
-        // is the gesture that opens the drawer. Only when NOT typing, so
-        // Alt+letter shortcuts in a text field are untouched; Shift held
-        // as well means a language-switch hold, so that is excluded too.
+        if (ArrowCursorService.handleImeShortcut(
+                keyCode = keyCode,
+                repeatCount = event.repeatCount,
+                ctrlHeld = event.isCtrlPressed || ctrlDown,
+                shiftHeld = event.isShiftPressed || shiftDown,
+                altHeld = event.isAltPressed || altDown,
+                typing = typing,
+            )
+        ) {
+            imeConsumedShortcutKeys.add(keyCode)
+            return true
+        }
         if ((event.isAltPressed || altDown) && !(event.isShiftPressed || shiftDown) &&
             keyCode == KeyEvent.KEYCODE_D && !typing
         ) {
@@ -639,6 +647,9 @@ class ArrowCursorIME : InputMethodService() {
                 altDown = false
                 return super.onKeyUp(keyCode, event)
             }
+        }
+        if (imeConsumedShortcutKeys.remove(keyCode)) {
+            return true
         }
         return when (keyCode) {
             // Releasing an arrow stops the smooth glide on that axis.

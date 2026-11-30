@@ -39,6 +39,23 @@ class ArrowCursorService : AccessibilityService() {
     private var handleParams: WindowManager.LayoutParams? = null
     private var handleAdded = false
 
+    // Hint-number overlay & Help cheatsheet overlay
+    private var hintOverlayView: HintOverlayView? = null
+    private var hintOverlayAdded = false
+    private var hintNodes: List<Pair<Int, AccessibilityNodeInfo>> = emptyList()
+    private var hintBadges: List<HintOverlayView.HintBadge> = emptyList()
+    private var hintTypedPrefix: String = ""
+    private var helpOverlayView: HelpOverlayView? = null
+    private var helpOverlayAdded = false
+
+    // Keyboard Drag & Drop state (continuous GestureDescription stroke)
+    private var isDragging = false
+    private var activeDragStroke: GestureDescription.StrokeDescription? = null
+    private var dragGestureInFlight = false
+    private var pendingDragEnd = false
+    private var dragLastX = 0f
+    private var dragLastY = 0f
+
     // Pointer-drag state (finger on the pointer itself).
     private var dragDownX = 0f
     private var dragDownY = 0f
@@ -164,28 +181,28 @@ class ArrowCursorService : AccessibilityService() {
         }
 
         if (event.action != KeyEvent.ACTION_DOWN) return false
-        if (!::settings.isInitialized || !settings.cursorEnabled) return false
+        if (!::settings.isInitialized) return false
 
         val typing = isTypingTargetFocused()
-        val typingPaused = settings.autoPause && typing
         val ctrlHeld = event.isCtrlPressed || svcCtrlDown
         val shiftHeld = event.isShiftPressed || svcShiftDown
         val altHeld = event.isAltPressed || svcAltDown
-        val speed = settings.speedPx.toFloat()
 
         fun consume(): Boolean {
             consumedKeys.add(keyCode)
             return true
         }
 
-        // Alt+D: open the app drawer when not typing.
-        if (altHeld && !shiftHeld && !ctrlHeld && keyCode == KeyEvent.KEYCODE_D && !typing) {
-            if (event.repeatCount == 0) {
-                performOpenDrawer()
-                sendKeyTest("ALT+D")
-            }
+        // Handle universal shortcuts (cursor toggle works even when cursor is OFF,
+        // plus Hint mode, Help overlay, Drag mode, Zoom, and System Navigation).
+        if (handleGlobalShortcut(keyCode, event.repeatCount, ctrlHeld, shiftHeld, altHeld, typing)) {
             return consume()
         }
+
+        if (!settings.cursorEnabled) return false
+
+        val typingPaused = settings.autoPause && typing
+        val speed = settings.speedPx.toFloat()
 
         val isDpadArrow = keyCode == KeyEvent.KEYCODE_DPAD_UP ||
             keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
@@ -456,6 +473,9 @@ class ArrowCursorService : AccessibilityService() {
     override fun onDestroy() {
         if (instance === this) instance = null
         clearKeyState()
+        cancelDragMode()
+        dismissHintMode()
+        hideHelpOverlay()
         gestureHandler.removeCallbacks(snapRunnable)
         gestureHandler.removeCallbacks(restoreHandleRunnable)
         removeOverlayView()
@@ -489,6 +509,9 @@ class ArrowCursorService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         if (instance === this) instance = null
         clearKeyState()
+        cancelDragMode()
+        dismissHintMode()
+        hideHelpOverlay()
         removeOverlayView()
         removeControlPanel()
         removePointerHandle()
@@ -498,15 +521,22 @@ class ArrowCursorService : AccessibilityService() {
     private fun moveCursor(dx: Float, dy: Float) {
         overlayView?.moveBy(dx, dy)
         updateHandlePosition()
-        // The pointer just moved: restart the 1-second dwell timer for
-        // the magnetic snap (it only fires after the pointer has sat
-        // still near a button for a full second).
-        scheduleSnap()
+        if (isDragging) {
+            stepDragStroke()
+        } else {
+            // The pointer just moved: restart the 1-second dwell timer for
+            // the magnetic snap (it only fires after the pointer has sat
+            // still near a button for a full second).
+            scheduleSnap()
+        }
     }
 
     private fun moveCursorTo(x: Float, y: Float) {
         overlayView?.moveTo(x, y)
         updateHandlePosition()
+        if (isDragging) {
+            stepDragStroke()
+        }
     }
 
     // The overlay view's top-left corner in screen coordinates. The
@@ -1321,11 +1351,522 @@ class ArrowCursorService : AccessibilityService() {
             if (settings.showControlPanel) addControlPanel() else removeControlPanel()
         } else {
             clearKeyState()
+            cancelDragMode()
+            dismissHintMode()
+            hideHelpOverlay()
             removeOverlayView()
             removeControlPanel()
             removePointerHandle()
         }
         showNotification()
+    }
+
+    // ---------- Full-phone keyboard control (Nav, Drag, Zoom, Hints, Jump, Help) ----------
+
+    fun handleGlobalShortcut(
+        keyCode: Int,
+        repeatCount: Int,
+        ctrlHeld: Boolean,
+        shiftHeld: Boolean,
+        altHeld: Boolean,
+        typing: Boolean,
+    ): Boolean {
+        if (!::settings.isInitialized) return false
+
+        // 1. Toggle cursor ON/OFF (F9 or Ctrl+Shift+M) — works even when cursor is OFF.
+        if (keyCode == KeyEvent.KEYCODE_F9 ||
+            (ctrlHeld && shiftHeld && !altHeld && keyCode == KeyEvent.KEYCODE_M)
+        ) {
+            if (repeatCount == 0) toggleCursorEnabled()
+            return true
+        }
+
+        // 2. Active Hint Mode intercepts digits / Backspace / Enter / Esc / Alt+F.
+        if (hintOverlayAdded) {
+            if (repeatCount == 0 || keyCode == KeyEvent.KEYCODE_DEL) {
+                handleHintKey(keyCode, altHeld)
+            }
+            return true
+        }
+
+        // 3. Help overlay toggle (F1 or Alt+/) and Esc to close it.
+        if (keyCode == KeyEvent.KEYCODE_F1 ||
+            (altHeld && !shiftHeld && !ctrlHeld && keyCode == KeyEvent.KEYCODE_SLASH)
+        ) {
+            if (repeatCount == 0) toggleHelpOverlay()
+            return true
+        }
+        if (helpOverlayAdded && keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            if (repeatCount == 0) hideHelpOverlay()
+            return true
+        }
+
+        if (!settings.cursorEnabled) return false
+
+        // 4. Drag Mode controls (Alt+G or F8 toggles; Space/Enter/Esc drops when active).
+        if (keyCode == KeyEvent.KEYCODE_F8 ||
+            (altHeld && !shiftHeld && !ctrlHeld && keyCode == KeyEvent.KEYCODE_G && !typing)
+        ) {
+            if (repeatCount == 0) toggleDragMode()
+            return true
+        }
+        if (isDragging && (
+                keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                    (!typing && (keyCode == KeyEvent.KEYCODE_SPACE || keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_DPAD_CENTER))
+                )
+        ) {
+            if (repeatCount == 0) stopDragMode()
+            return true
+        }
+
+        // 5. Hint Number Mode (Alt+F).
+        if (altHeld && !shiftHeld && !ctrlHeld && keyCode == KeyEvent.KEYCODE_F && !typing) {
+            if (repeatCount == 0) startHintMode()
+            return true
+        }
+
+        // 6. Pinch-to-Zoom (Ctrl + = / + / -).
+        if (ctrlHeld && !altHeld && (
+                keyCode == KeyEvent.KEYCODE_EQUALS ||
+                    keyCode == KeyEvent.KEYCODE_PLUS ||
+                    keyCode == KeyEvent.KEYCODE_NUMPAD_ADD
+                )
+        ) {
+            if (repeatCount == 0) performPinchZoom(zoomIn = true)
+            return true
+        }
+        if (ctrlHeld && !altHeld && (
+                keyCode == KeyEvent.KEYCODE_MINUS ||
+                    keyCode == KeyEvent.KEYCODE_NUMPAD_SUBTRACT
+                )
+        ) {
+            if (repeatCount == 0) performPinchZoom(zoomIn = false)
+            return true
+        }
+
+        // 7. Escape -> System Back.
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE && !ctrlHeld && !altHeld) {
+            if (repeatCount == 0) {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                sendKeyTest("BACK")
+            }
+            return true
+        }
+
+        // 8. Alt + Navigation / Screen Jump (only when not typing and Shift not held,
+        // so Alt+Shift language switch and typing shortcuts stay untouched).
+        if (altHeld && !shiftHeld && !ctrlHeld && !typing) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (repeatCount == 0) performGlobalAction(GLOBAL_ACTION_BACK)
+                    return true
+                }
+                KeyEvent.KEYCODE_H -> {
+                    if (repeatCount == 0) performGlobalAction(GLOBAL_ACTION_HOME)
+                    return true
+                }
+                KeyEvent.KEYCODE_R, KeyEvent.KEYCODE_TAB -> {
+                    if (repeatCount == 0) performGlobalAction(GLOBAL_ACTION_RECENTS)
+                    return true
+                }
+                KeyEvent.KEYCODE_D -> {
+                    if (repeatCount == 0) {
+                        performOpenDrawer()
+                        sendKeyTest("ALT+D")
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_N -> {
+                    if (repeatCount == 0) performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+                    return true
+                }
+                KeyEvent.KEYCODE_Q -> {
+                    if (repeatCount == 0) performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+                    return true
+                }
+                KeyEvent.KEYCODE_P -> {
+                    if (repeatCount == 0) performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
+                    return true
+                }
+                KeyEvent.KEYCODE_S -> {
+                    if (repeatCount == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_L -> {
+                    if (repeatCount == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_1 -> { if (repeatCount == 0) jumpToScreenFraction(0.20f, 0.20f); return true }
+                KeyEvent.KEYCODE_2 -> { if (repeatCount == 0) jumpToScreenFraction(0.80f, 0.20f); return true }
+                KeyEvent.KEYCODE_3 -> { if (repeatCount == 0) jumpToScreenFraction(0.20f, 0.80f); return true }
+                KeyEvent.KEYCODE_4 -> { if (repeatCount == 0) jumpToScreenFraction(0.80f, 0.80f); return true }
+                KeyEvent.KEYCODE_5, KeyEvent.KEYCODE_C -> {
+                    if (repeatCount == 0) jumpToScreenFraction(0.50f, 0.50f)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun toggleCursorEnabled() {
+        val next = !settings.cursorEnabled
+        settings.cursorEnabled = next
+        val msg = if (next) R.string.cursor_toggled_on else R.string.cursor_toggled_off
+        android.widget.Toast.makeText(this, getString(msg), android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    private fun jumpToScreenFraction(fx: Float, fy: Float) {
+        val (w, h) = realScreenSize()
+        moveCursorToScreen(w * fx, h * fy)
+    }
+
+    // --- Drag & Drop Mode ---
+
+    private val dragStrokeCallback = object : AccessibilityService.GestureResultCallback() {
+        override fun onCompleted(gestureDescription: GestureDescription?) {
+            dragGestureInFlight = false
+            if (pendingDragEnd) {
+                finishDragStroke()
+            } else if (isDragging) {
+                stepDragStroke()
+            }
+        }
+
+        override fun onCancelled(gestureDescription: GestureDescription?) {
+            cancelDragMode()
+        }
+    }
+
+    private fun toggleDragMode() {
+        if (isDragging) stopDragMode() else startDragMode()
+    }
+
+    private fun startDragMode() {
+        if (isDragging) return
+        cancelSnap()
+        gestureHandler.removeCallbacks(restoreHandleRunnable)
+        if (handleAdded) removePointerHandle()
+
+        val x = pointerScreenX()
+        val y = pointerScreenY()
+        val path = Path().apply {
+            moveTo(x, y)
+            lineTo(x + 1f, y + 1f)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0, 50, true)
+        isDragging = true
+        pendingDragEnd = false
+        dragGestureInFlight = true
+        activeDragStroke = stroke
+        dragLastX = x + 1f
+        dragLastY = y + 1f
+        overlayView?.isDragging = true
+        android.widget.Toast.makeText(this, getString(R.string.drag_started), android.widget.Toast.LENGTH_SHORT).show()
+
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        dispatchGesture(gesture, dragStrokeCallback, gestureHandler)
+    }
+
+    private fun stepDragStroke() {
+        if (!isDragging || dragGestureInFlight || pendingDragEnd) return
+        val stroke = activeDragStroke ?: return
+        val x = pointerScreenX()
+        val y = pointerScreenY()
+        if (kotlin.math.hypot(x - dragLastX, y - dragLastY) < 1f) return
+        val path = Path().apply {
+            moveTo(dragLastX, dragLastY)
+            lineTo(x, y)
+        }
+        dragGestureInFlight = true
+        val next = stroke.continueStroke(path, 0, 40, true)
+        activeDragStroke = next
+        dragLastX = x
+        dragLastY = y
+        val gesture = GestureDescription.Builder().addStroke(next).build()
+        dispatchGesture(gesture, dragStrokeCallback, gestureHandler)
+    }
+
+    private fun stopDragMode() {
+        if (!isDragging) return
+        isDragging = false
+        overlayView?.isDragging = false
+        if (dragGestureInFlight) {
+            pendingDragEnd = true
+        } else {
+            finishDragStroke()
+        }
+        android.widget.Toast.makeText(this, getString(R.string.drag_ended), android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    private fun finishDragStroke() {
+        pendingDragEnd = false
+        val stroke = activeDragStroke
+        activeDragStroke = null
+        dragGestureInFlight = false
+        if (stroke != null) {
+            val x = pointerScreenX()
+            val y = pointerScreenY()
+            val path = Path().apply {
+                moveTo(dragLastX, dragLastY)
+                if (kotlin.math.hypot(x - dragLastX, y - dragLastY) >= 1f) {
+                    lineTo(x, y)
+                } else {
+                    lineTo(dragLastX + 1f, dragLastY)
+                }
+            }
+            val endStroke = stroke.continueStroke(path, 0, 40, false)
+            val gesture = GestureDescription.Builder().addStroke(endStroke).build()
+            dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    restoreHandleDelayed(120)
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    restoreHandleDelayed(120)
+                }
+            }, gestureHandler)
+        } else {
+            restoreHandleDelayed(120)
+        }
+    }
+
+    private fun cancelDragMode() {
+        isDragging = false
+        pendingDragEnd = false
+        dragGestureInFlight = false
+        activeDragStroke = null
+        overlayView?.isDragging = false
+        if (::settings.isInitialized && settings.cursorEnabled) {
+            restoreHandleDelayed(120)
+        }
+    }
+
+    // --- Pinch-to-Zoom ---
+
+    private fun performPinchZoom(zoomIn: Boolean) {
+        cancelSnap()
+        val (w, h) = realScreenSize()
+        val cx = pointerScreenX().coerceIn(w * 0.25f, w * 0.75f)
+        val cy = pointerScreenY().coerceIn(h * 0.25f, h * 0.75f)
+        val inner = minOf(w, h) * 0.05f
+        val outer = minOf(w, h) * 0.22f
+        val startOffset = if (zoomIn) inner else outer
+        val endOffset = if (zoomIn) outer else inner
+
+        val path1 = Path().apply {
+            moveTo(cx - startOffset, cy - startOffset)
+            lineTo(cx - endOffset, cy - endOffset)
+        }
+        val path2 = Path().apply {
+            moveTo(cx + startOffset, cy + startOffset)
+            lineTo(cx + endOffset, cy + endOffset)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path1, 0, 280L))
+            .addStroke(GestureDescription.StrokeDescription(path2, 0, 280L))
+            .build()
+        dispatchPointerGesture(gesture, 320)
+    }
+
+    // --- Vimium-style Hint Number Mode ---
+
+    private fun startHintMode() {
+        dismissHintMode()
+        val root = rootInActiveWindow ?: return
+        val wm = windowManager ?: run { root.recycle(); return }
+        val (ox, oy) = overlayScreenOffset()
+        val minSpacing = 18f * resources.displayMetrics.density
+        val collected = ArrayList<Pair<AccessibilityNodeInfo, android.graphics.Rect>>()
+
+        fun walk(node: AccessibilityNodeInfo) {
+            if (collected.size >= 60) return
+            val bounds = android.graphics.Rect()
+            node.getBoundsInScreen(bounds)
+            if (node.isClickable && node.isEnabled && node.isVisibleToUser &&
+                bounds.width() > 0 && bounds.height() > 0
+            ) {
+                val duplicate = collected.any { (_, existing) ->
+                    kotlin.math.hypot(
+                        (bounds.centerX() - existing.centerX()).toFloat(),
+                        (bounds.centerY() - existing.centerY()).toFloat(),
+                    ) < minSpacing
+                }
+                if (!duplicate) {
+                    collected.add(AccessibilityNodeInfo.obtain(node) to bounds)
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child)
+                child.recycle()
+            }
+        }
+
+        walk(root)
+        root.recycle()
+
+        if (collected.isEmpty()) {
+            android.widget.Toast.makeText(this, getString(R.string.hint_no_buttons), android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        collected.sortWith(compareBy({ it.second.top / 40 }, { it.second.left }))
+        val numberedNodes = ArrayList<Pair<Int, AccessibilityNodeInfo>>(collected.size)
+        val badges = ArrayList<HintOverlayView.HintBadge>(collected.size)
+        for ((idx, pair) in collected.withIndex()) {
+            val num = idx + 1
+            numberedNodes.add(num to pair.first)
+            val localRect = android.graphics.Rect(pair.second).apply {
+                offset(-ox.toInt(), -oy.toInt())
+            }
+            badges.add(HintOverlayView.HintBadge(num, localRect))
+        }
+
+        hintNodes = numberedNodes
+        hintBadges = badges
+        hintTypedPrefix = ""
+
+        val view = HintOverlayView(this)
+        view.setHints(hintBadges, hintTypedPrefix, getString(R.string.hint_banner_prompt))
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        )
+        wm.addView(view, params)
+        hintOverlayView = view
+        hintOverlayAdded = true
+    }
+
+    private fun handleHintKey(keyCode: Int, altHeld: Boolean) {
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE ||
+            (altHeld && keyCode == KeyEvent.KEYCODE_F)
+        ) {
+            dismissHintMode()
+            return
+        }
+        if (keyCode == KeyEvent.KEYCODE_DEL) {
+            if (hintTypedPrefix.isNotEmpty()) {
+                hintTypedPrefix = hintTypedPrefix.dropLast(1)
+                hintOverlayView?.setHints(hintBadges, hintTypedPrefix, getString(R.string.hint_banner_prompt))
+            }
+            return
+        }
+        if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+            val targetNum = hintTypedPrefix.toIntOrNull()
+            val match = hintNodes.firstOrNull { it.first == targetNum }
+                ?: hintNodes.firstOrNull { it.first.toString().startsWith(hintTypedPrefix) && hintTypedPrefix.isNotEmpty() }
+            if (match != null) {
+                activateHintNode(match.second)
+            }
+            dismissHintMode()
+            return
+        }
+        val digit = when (keyCode) {
+            KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_NUMPAD_0 -> "0"
+            KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_NUMPAD_1 -> "1"
+            KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_NUMPAD_2 -> "2"
+            KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_NUMPAD_3 -> "3"
+            KeyEvent.KEYCODE_4, KeyEvent.KEYCODE_NUMPAD_4 -> "4"
+            KeyEvent.KEYCODE_5, KeyEvent.KEYCODE_NUMPAD_5 -> "5"
+            KeyEvent.KEYCODE_6, KeyEvent.KEYCODE_NUMPAD_6 -> "6"
+            KeyEvent.KEYCODE_7, KeyEvent.KEYCODE_NUMPAD_7 -> "7"
+            KeyEvent.KEYCODE_8, KeyEvent.KEYCODE_NUMPAD_8 -> "8"
+            KeyEvent.KEYCODE_9, KeyEvent.KEYCODE_NUMPAD_9 -> "9"
+            else -> null
+        } ?: return
+
+        val nextPrefix = hintTypedPrefix + digit
+        val matches = hintNodes.filter { it.first.toString().startsWith(nextPrefix) }
+        if (matches.isEmpty()) {
+            return
+        }
+        hintTypedPrefix = nextPrefix
+        if (matches.size == 1 && matches[0].first.toString() == hintTypedPrefix) {
+            activateHintNode(matches[0].second)
+            dismissHintMode()
+        } else {
+            hintOverlayView?.setHints(hintBadges, hintTypedPrefix, getString(R.string.hint_banner_prompt))
+        }
+    }
+
+    private fun activateHintNode(node: AccessibilityNodeInfo) {
+        val bounds = android.graphics.Rect()
+        node.getBoundsInScreen(bounds)
+        if (bounds.width() > 0 && bounds.height() > 0) {
+            moveCursorToScreen(bounds.centerX().toFloat(), bounds.centerY().toFloat())
+        }
+        clickNodeOrTap(node)
+    }
+
+    private fun dismissHintMode() {
+        if (hintOverlayAdded) {
+            val view = hintOverlayView
+            val wm = windowManager
+            if (view != null && wm != null) {
+                try {
+                    wm.removeView(view)
+                } catch (e: IllegalArgumentException) {
+                    // Already removed.
+                }
+            }
+        }
+        hintOverlayView = null
+        hintOverlayAdded = false
+        hintTypedPrefix = ""
+        for ((_, node) in hintNodes) {
+            node.recycle()
+        }
+        hintNodes = emptyList()
+        hintBadges = emptyList()
+    }
+
+    // --- Shortcut Help Overlay ---
+
+    private fun toggleHelpOverlay() {
+        if (helpOverlayAdded) hideHelpOverlay() else showHelpOverlay()
+    }
+
+    private fun showHelpOverlay() {
+        if (helpOverlayAdded) return
+        val wm = windowManager ?: return
+        val view = HelpOverlayView(this)
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        )
+        wm.addView(view, params)
+        helpOverlayView = view
+        helpOverlayAdded = true
+    }
+
+    private fun hideHelpOverlay() {
+        if (!helpOverlayAdded) return
+        val view = helpOverlayView
+        val wm = windowManager
+        if (view != null && wm != null) {
+            try {
+                wm.removeView(view)
+            } catch (e: IllegalArgumentException) {
+                // Already removed.
+            }
+        }
+        helpOverlayView = null
+        helpOverlayAdded = false
     }
 
     private fun addControlPanel() {
@@ -1546,6 +2087,19 @@ class ArrowCursorService : AccessibilityService() {
             val svc = instance ?: return false
             svc.performClick()
             return true
+        }
+
+        fun handleImeShortcut(
+            keyCode: Int,
+            repeatCount: Int,
+            ctrlHeld: Boolean,
+            shiftHeld: Boolean,
+            altHeld: Boolean,
+            typing: Boolean,
+        ): Boolean {
+            return instance?.handleGlobalShortcut(
+                keyCode, repeatCount, ctrlHeld, shiftHeld, altHeld, typing,
+            ) ?: false
         }
 
         const val ACTION_KEY_TEST = "com.farid.arrowcursor.KEY_TEST"
