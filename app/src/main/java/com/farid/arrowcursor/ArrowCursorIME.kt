@@ -275,10 +275,23 @@ class ArrowCursorIME : InputMethodService() {
                 }
                 else -> { // "move"
                     if (settings.glideEnabled) {
-                        if (repeatCount == 0) {
-                            sendCommand("move", dx = dirX * step, dy = dirY * step)
+                        val edgeTriggered = if (repeatCount == 0) {
+                            ArrowCursorService.triggerMoveOrEdgeScroll(dirX * step, dirY * step)
+                                ?: run {
+                                    sendCommand("moveEdge", dx = dirX * step, dy = dirY * step)
+                                    false
+                                }
+                        } else {
+                            false
                         }
-                        sendCommand("moveStart", dx = dirX * normalTick, dy = dirY * normalTick)
+                        if (!edgeTriggered) {
+                            sendCommand("moveStart", dx = dirX * normalTick, dy = dirY * normalTick)
+                        }
+                    } else if (repeatCount == 0) {
+                        val handled = ArrowCursorService.triggerMoveOrEdgeScroll(dirX * step, dirY * step)
+                        if (handled == null) {
+                            sendCommand("moveEdge", dx = dirX * step, dy = dirY * step)
+                        }
                     } else {
                         sendCommand("move", dx = dirX * step, dy = dirY * step)
                     }

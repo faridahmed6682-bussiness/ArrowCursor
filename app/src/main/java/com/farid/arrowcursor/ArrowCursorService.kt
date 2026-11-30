@@ -89,6 +89,10 @@ class ArrowCursorService : AccessibilityService() {
                     intent.getFloatExtra(EXTRA_DX, 0f),
                     intent.getFloatExtra(EXTRA_DY, 0f),
                 )
+                "moveEdge" -> moveOrEdgeScroll(
+                    intent.getFloatExtra(EXTRA_DX, 0f),
+                    intent.getFloatExtra(EXTRA_DY, 0f),
+                )
                 "moveStart" -> moveStart(
                     intent.getFloatExtra(EXTRA_DX, 0f),
                     intent.getFloatExtra(EXTRA_DY, 0f),
@@ -281,12 +285,16 @@ class ArrowCursorService : AccessibilityService() {
                 else -> {
                     val tickStep = maxOf(3f, speed / 3f)
                     if (settings.glideEnabled) {
-                        if (event.repeatCount == 0) {
-                            moveCursor(dirX * speed, dirY * speed)
+                        val edgeTriggered = if (event.repeatCount == 0) {
+                            moveOrEdgeScroll(dirX * speed, dirY * speed)
+                        } else {
+                            false
                         }
-                        moveStart(dirX * tickStep, dirY * tickStep)
+                        if (!edgeTriggered) {
+                            moveStart(dirX * tickStep, dirY * tickStep)
+                        }
                     } else {
-                        moveCursor(dirX * speed, dirY * speed)
+                        moveOrEdgeScroll(dirX * speed, dirY * speed, allowEdgeScroll = event.repeatCount == 0)
                     }
                 }
             }
@@ -520,6 +528,40 @@ class ArrowCursorService : AccessibilityService() {
         removeControlPanel()
         removePointerHandle()
         return super.onUnbind(intent)
+    }
+
+    private var lastEdgeScrollTime = 0L
+
+    private fun moveOrEdgeScroll(
+        dx: Float,
+        dy: Float,
+        allowEdgeScroll: Boolean = true,
+    ): Boolean {
+        val view = overlayView
+        if (allowEdgeScroll && !isDragging && view != null) {
+            val w = if (view.width > 0) view.width.toFloat() else realScreenSize().first
+            val h = if (view.height > 0) view.height.toFloat() else realScreenSize().second
+            val edgeTol = 6f
+            val atRight = dx > 0f && view.cursorX >= w - edgeTol
+            val atLeft = dx < 0f && view.cursorX <= edgeTol
+            val atBottom = dy > 0f && view.cursorY >= h - edgeTol
+            val atTop = dy < 0f && view.cursorY <= edgeTol
+            val now = SystemClock.uptimeMillis()
+            if (atRight || atLeft || atBottom || atTop) {
+                if (now - lastEdgeScrollTime >= 350L) {
+                    lastEdgeScrollTime = now
+                    when {
+                        atRight -> performHorizontalScroll(-1f)
+                        atLeft -> performHorizontalScroll(1f)
+                        atBottom -> performScroll(-1f)
+                        atTop -> performScroll(1f)
+                    }
+                }
+                return true
+            }
+        }
+        moveCursor(dx, dy)
+        return false
     }
 
     private fun moveCursor(dx: Float, dy: Float) {
@@ -858,6 +900,21 @@ class ArrowCursorService : AccessibilityService() {
         cancelSnap()
         val x = pointerScreenX()
         val y = pointerScreenY()
+        if (isLauncherActive()) {
+            // Only use Accessibility vertical scrolling on a launcher if the
+            // active view is truly a vertical list (e.g. vertical app drawer);
+            // horizontal pagers like Samsung One UI Home / Apps Drawer must
+            // swipe vertically instead (swipe up opens Apps Drawer).
+            if (scrollNodeAt(x, y, forward = direction < 0f, horizontal = false, skipHorizontalNodes = true)) {
+                return
+            }
+            if (direction < 0f) {
+                swipeOpenDrawer()
+            } else {
+                swipeLauncherDown()
+            }
+            return
+        }
         if (scrollNodeAt(x, y, forward = direction < 0f)) return
         val distance = realScreenSize().second * 0.4f * direction
         performSwipe(0f, distance)
@@ -921,6 +978,7 @@ class ArrowCursorService : AccessibilityService() {
         y: Float,
         forward: Boolean,
         horizontal: Boolean = false,
+        skipHorizontalNodes: Boolean = false,
     ): Boolean {
         val root = rootInActiveWindow ?: return false
         val candidates = ArrayList<AccessibilityNodeInfo>()
@@ -955,9 +1013,11 @@ class ArrowCursorService : AccessibilityService() {
         }
         var ok = false
         for (node in candidates) {
+            val isHoriz = isHorizontallyScrollable(node)
+            if (skipHorizontalNodes && isHoriz) continue
             if (pageAction != 0 && node.performAction(pageAction)) { ok = true; break }
             if (node.performAction(dirAction)) { ok = true; break }
-            if (!horizontal || isHorizontallyScrollable(node)) {
+            if (!horizontal || isHoriz) {
                 if (node.performAction(genericAction)) { ok = true; break }
             }
         }
@@ -1035,27 +1095,41 @@ class ArrowCursorService : AccessibilityService() {
         // Launchers (Samsung One UI Home, Pixel Launcher, MIUI, ColorOS,
         // Nova, etc.) often return true on Accessibility scroll actions
         // without actually flipping pages. Swiping cleanly across the
-        // center (20% <-> 80%) works universally on every launcher.
+        // center (18% <-> 82%) works universally on every launcher.
         if (isLauncherActive()) {
-            performPageSwipe(direction, durationMs = 220)
+            performPageSwipe(direction, durationMs = 260)
             return
         }
         val x = pointerScreenX()
         val y = pointerScreenY()
         if (scrollNodeAt(x, y, forward = direction < 0f, horizontal = true)) return
-        performPageSwipe(direction, durationMs = 220)
+        performPageSwipe(direction, durationMs = 260)
+    }
+
+    private fun defaultLauncherPackage(): String? {
+        return try {
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                ?.activityInfo?.packageName
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun isLauncherActive(): Boolean {
         return try {
             val root = rootInActiveWindow ?: return false
-            val pkg = root.packageName?.toString()?.lowercase() ?: ""
+            val pkg = root.packageName?.toString() ?: ""
             root.recycle()
-            pkg.contains("launcher") ||
-                pkg.contains("trebuchet") ||
-                pkg == "com.miui.home" ||
-                pkg.contains("lawnchair") ||
-                pkg.endsWith(".home")
+            if (pkg.isEmpty()) return false
+            val defaultHome = defaultLauncherPackage()
+            if (defaultHome != null && pkg == defaultHome) return true
+            val lower = pkg.lowercase()
+            lower.contains("launcher") ||
+                lower.contains("trebuchet") ||
+                lower == "com.miui.home" ||
+                lower.contains("lawnchair") ||
+                lower.endsWith(".home")
         } catch (e: Exception) {
             false
         }
@@ -1078,15 +1152,15 @@ class ArrowCursorService : AccessibilityService() {
     }
 
     /**
-     * Swipe to change a page (home screen / app drawer), spanning 20% <-> 80%
+     * Swipe to change a page (home screen / app drawer), spanning 18% <-> 82%
      * across the screen middle so it never triggers Android's edge Back
      * gesture (0..10% / 90..100%) on Gesture Navigation devices.
      */
-    private fun performPageSwipe(direction: Float, durationMs: Int = 220) {
+    private fun performPageSwipe(direction: Float, durationMs: Int = 260) {
         val (width, height) = realScreenSize()
-        val startX = if (direction < 0f) width * 0.80f else width * 0.20f
-        val endX = if (direction < 0f) width * 0.20f else width * 0.80f
-        val startY = height * 0.45f
+        val startX = if (direction < 0f) width * 0.82f else width * 0.18f
+        val endX = if (direction < 0f) width * 0.18f else width * 0.82f
+        val startY = height * 0.50f
         val path = Path().apply {
             moveTo(startX, startY)
             lineTo(endX, startY)
@@ -1094,7 +1168,7 @@ class ArrowCursorService : AccessibilityService() {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs.toLong()))
             .build()
-        dispatchPointerGesture(gesture, 260)
+        dispatchPointerGesture(gesture, (durationMs + 60).toLong())
     }
 
     private fun performSwipe(dx: Float, dy: Float, durationMs: Int = 300) {
@@ -1143,9 +1217,22 @@ class ArrowCursorService : AccessibilityService() {
             lineTo(x, height * 0.22f)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 220L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 240L))
             .build()
-        dispatchPointerGesture(gesture, 260)
+        dispatchPointerGesture(gesture, 280)
+    }
+
+    private fun swipeLauncherDown() {
+        val (width, height) = realScreenSize()
+        val x = width * 0.5f
+        val path = Path().apply {
+            moveTo(x, height * 0.30f)
+            lineTo(x, height * 0.72f)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 240L))
+            .build()
+        dispatchPointerGesture(gesture, 280)
     }
 
     private fun isTypingTargetFocused(): Boolean {
@@ -2164,6 +2251,10 @@ class ArrowCursorService : AccessibilityService() {
 
         fun refreshNotification() {
             instanceRef?.get()?.showNotification()
+        }
+
+        fun triggerMoveOrEdgeScroll(dx: Float, dy: Float): Boolean? {
+            return instanceRef?.get()?.moveOrEdgeScroll(dx, dy, allowEdgeScroll = true)
         }
 
         fun triggerSendFromIme(allowAnyPosition: Boolean): Boolean {
