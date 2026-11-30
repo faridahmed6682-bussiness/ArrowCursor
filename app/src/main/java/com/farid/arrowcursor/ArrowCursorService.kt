@@ -91,6 +91,7 @@ class ArrowCursorService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        instance = this
         settings = CursorSettings(this)
         settings.registerListener(prefsListener)
         ContextCompat.registerReceiver(
@@ -110,44 +111,197 @@ class ArrowCursorService : AccessibilityService() {
         showNotification()
     }
 
+    // Hardware-keyboard modifier and key-consume tracking for onKeyEvent
+    // (when keys arrive via AccessibilityService instead of IME, e.g.,
+    // on the Home Screen or Apps Drawer where no text field is active).
+    private var svcCtrlDown = false
+    private var svcShiftDown = false
+    private var svcAltDown = false
+    private val consumedKeys = HashSet<Int>()
+    private var svcSpaceLongPressFired = false
+    private val svcSpaceLongPressRunnable = Runnable {
+        svcSpaceLongPressFired = true
+        performLongPress()
+    }
+
     override fun onKeyEvent(event: KeyEvent): Boolean {
+        val keyCode = event.keyCode
+        when (keyCode) {
+            KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> {
+                svcCtrlDown = event.action == KeyEvent.ACTION_DOWN
+                return false
+            }
+            KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> {
+                svcShiftDown = event.action == KeyEvent.ACTION_DOWN
+                return false
+            }
+            KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> {
+                svcAltDown = event.action == KeyEvent.ACTION_DOWN
+                return false
+            }
+        }
+
+        if (event.action == KeyEvent.ACTION_UP) {
+            if (!consumedKeys.remove(keyCode)) return false
+            return when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP -> { moveStop(0f, -1f); true }
+                KeyEvent.KEYCODE_DPAD_DOWN -> { moveStop(0f, 1f); true }
+                KeyEvent.KEYCODE_DPAD_LEFT -> { moveStop(-1f, 0f); true }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> { moveStop(1f, 0f); true }
+                KeyEvent.KEYCODE_NUMPAD_8 -> { moveStop(0f, -1f); true }
+                KeyEvent.KEYCODE_NUMPAD_2 -> { moveStop(0f, 1f); true }
+                KeyEvent.KEYCODE_NUMPAD_4 -> { moveStop(-1f, 0f); true }
+                KeyEvent.KEYCODE_NUMPAD_6 -> { moveStop(1f, 0f); true }
+                KeyEvent.KEYCODE_SPACE -> {
+                    gestureHandler.removeCallbacks(svcSpaceLongPressRunnable)
+                    if (!svcSpaceLongPressFired) {
+                        performClick()
+                    }
+                    true
+                }
+                else -> true
+            }
+        }
+
         if (event.action != KeyEvent.ACTION_DOWN) return false
-        if (!settings.cursorEnabled) return false
+        if (!::settings.isInitialized || !settings.cursorEnabled) return false
 
-        // Typing keys pause while a text field is focused so typing still works,
-        // but arrow keys ALWAYS move the pointer — like a real mouse.
-        val typingPaused = settings.autoPause && isTypingTargetFocused()
-
+        val typing = isTypingTargetFocused()
+        val typingPaused = settings.autoPause && typing
+        val ctrlHeld = event.isCtrlPressed || svcCtrlDown
+        val shiftHeld = event.isShiftPressed || svcShiftDown
+        val altHeld = event.isAltPressed || svcAltDown
         val speed = settings.speedPx.toFloat()
-        // `when` used as an expression: every branch ends in Boolean.
-        return when (event.keyCode) {
+
+        fun consume(): Boolean {
+            consumedKeys.add(keyCode)
+            return true
+        }
+
+        // Alt+D: open the app drawer when not typing.
+        if (altHeld && !shiftHeld && !ctrlHeld && keyCode == KeyEvent.KEYCODE_D && !typing) {
+            if (event.repeatCount == 0) {
+                performOpenDrawer()
+                sendKeyTest("ALT+D")
+            }
+            return consume()
+        }
+
+        val isDpadArrow = keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+            keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+            keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+            keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+        val isNumpadMove = !typing && settings.numpadMouse && (
+            keyCode == KeyEvent.KEYCODE_NUMPAD_8 ||
+                keyCode == KeyEvent.KEYCODE_NUMPAD_2 ||
+                keyCode == KeyEvent.KEYCODE_NUMPAD_4 ||
+                keyCode == KeyEvent.KEYCODE_NUMPAD_6
+            )
+
+        // Alt+Enter while typing: click right at the pointer (lets user click
+        // any button such as Send while a text box still has focus).
+        if (typing && altHeld && !shiftHeld && !ctrlHeld &&
+            (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
+        ) {
+            if (event.repeatCount == 0) {
+                performClick()
+                sendKeyTest("ALT+ENTER")
+            }
+            return consume()
+        }
+
+        // Ctrl+Enter while typing: find and click the Send/Submit button.
+        if (typing && ctrlHeld && !shiftHeld && !altHeld &&
+            (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
+        ) {
+            if (event.repeatCount == 0) {
+                performSend(allowAnyPosition = true)
+                sendKeyTest("CTRL+ENTER")
+            }
+            return consume()
+        }
+
+        // Never intercept system/editor shortcuts like Ctrl+C/V/B, Meta+...
+        if ((ctrlHeld || event.isMetaPressed) && !(isDpadArrow || isNumpadMove)) {
+            return false
+        }
+
+        // In a text field, Shift+arrow selects text and Ctrl+arrow jumps by word.
+        if (typing && (shiftHeld || ctrlHeld) && isDpadArrow) {
+            return false
+        }
+
+        val arrowAction = when {
+            shiftHeld -> settings.shiftArrowAction
+            ctrlHeld -> settings.ctrlArrowAction
+            else -> "move"
+        }
+
+        fun doServiceArrow(dirX: Float, dirY: Float) {
+            when (arrowAction) {
+                "scroll" -> {
+                    if (dirY != 0f) {
+                        performScroll(-dirY)
+                    } else if (event.repeatCount == 0) {
+                        performHorizontalScroll(-dirX)
+                    }
+                }
+                "fine" -> {
+                    val fineStep = maxOf(2f, speed / 6f)
+                    if (settings.glideEnabled) {
+                        if (event.repeatCount == 0) {
+                            moveCursor(dirX * fineStep, dirY * fineStep)
+                        }
+                        moveStart(dirX * 2f, dirY * 2f)
+                    } else {
+                        moveCursor(dirX * fineStep, dirY * fineStep)
+                    }
+                }
+                else -> {
+                    val tickStep = maxOf(3f, speed / 3f)
+                    if (settings.glideEnabled) {
+                        if (event.repeatCount == 0) {
+                            moveCursor(dirX * speed, dirY * speed)
+                        }
+                        moveStart(dirX * tickStep, dirY * tickStep)
+                    } else {
+                        moveCursor(dirX * speed, dirY * speed)
+                    }
+                }
+            }
+        }
+
+        return when (keyCode) {
             KeyEvent.KEYCODE_DPAD_UP -> {
-                moveCursor(0f, -speed)
+                doServiceArrow(0f, -1f)
                 sendKeyTest("UP")
-                true
+                consume()
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
-                moveCursor(0f, speed)
+                doServiceArrow(0f, 1f)
                 sendKeyTest("DOWN")
-                true
+                consume()
             }
             KeyEvent.KEYCODE_DPAD_LEFT -> {
-                moveCursor(-speed, 0f)
+                doServiceArrow(-1f, 0f)
                 sendKeyTest("LEFT")
-                true
+                consume()
             }
             KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                moveCursor(speed, 0f)
+                doServiceArrow(1f, 0f)
                 sendKeyTest("RIGHT")
-                true
+                consume()
             }
             KeyEvent.KEYCODE_SPACE -> {
                 if (typingPaused) {
                     false
                 } else if (settings.clickKey == "space" || settings.clickKey == "both") {
-                    performClick()
-                    sendKeyTest("SPACE")
-                    true
+                    if (event.repeatCount == 0) {
+                        svcSpaceLongPressFired = false
+                        gestureHandler.postDelayed(svcSpaceLongPressRunnable, 500L)
+                        sendKeyTest("SPACE")
+                    }
+                    consume()
                 } else {
                     false
                 }
@@ -156,22 +310,136 @@ class ArrowCursorService : AccessibilityService() {
                 if (typingPaused) {
                     false
                 } else if (settings.clickKey == "enter" || settings.clickKey == "both") {
-                    performClick()
-                    sendKeyTest("ENTER")
-                    true
+                    if (event.repeatCount == 0) {
+                        performClick()
+                        sendKeyTest("ENTER")
+                    }
+                    consume()
                 } else {
                     false
                 }
             }
             KeyEvent.KEYCODE_PAGE_UP -> {
-                performScroll(1f)
-                sendKeyTest("PGUP")
-                true
+                if (typing && shiftHeld) {
+                    false
+                } else {
+                    if (shiftHeld) {
+                        if (event.repeatCount == 0) performHorizontalScroll(1f)
+                    } else {
+                        performScroll(1f)
+                    }
+                    sendKeyTest("PGUP")
+                    consume()
+                }
             }
             KeyEvent.KEYCODE_PAGE_DOWN -> {
-                performScroll(-1f)
-                sendKeyTest("PGDN")
-                true
+                if (typing && shiftHeld) {
+                    false
+                } else {
+                    if (shiftHeld) {
+                        if (event.repeatCount == 0) performHorizontalScroll(-1f)
+                    } else {
+                        performScroll(-1f)
+                    }
+                    sendKeyTest("PGDN")
+                    consume()
+                }
+            }
+            KeyEvent.KEYCODE_MOVE_HOME -> {
+                if (typing) {
+                    false
+                } else {
+                    if (event.repeatCount == 0) scrollToEdge(forward = false)
+                    sendKeyTest("HOME")
+                    consume()
+                }
+            }
+            KeyEvent.KEYCODE_MOVE_END -> {
+                if (typing) {
+                    false
+                } else {
+                    if (event.repeatCount == 0) scrollToEdge(forward = true)
+                    sendKeyTest("END")
+                    consume()
+                }
+            }
+            KeyEvent.KEYCODE_NUMPAD_8 -> {
+                if (typing || !settings.numpadMouse) false
+                else {
+                    doServiceArrow(0f, -1f)
+                    consume()
+                }
+            }
+            KeyEvent.KEYCODE_NUMPAD_2 -> {
+                if (typing || !settings.numpadMouse) false
+                else {
+                    doServiceArrow(0f, 1f)
+                    consume()
+                }
+            }
+            KeyEvent.KEYCODE_NUMPAD_4 -> {
+                if (typing || !settings.numpadMouse) false
+                else {
+                    doServiceArrow(-1f, 0f)
+                    consume()
+                }
+            }
+            KeyEvent.KEYCODE_NUMPAD_6 -> {
+                if (typing || !settings.numpadMouse) false
+                else {
+                    doServiceArrow(1f, 0f)
+                    consume()
+                }
+            }
+            KeyEvent.KEYCODE_NUMPAD_5 -> {
+                if (typing || !settings.numpadMouse) false
+                else {
+                    if (event.repeatCount == 0) performClick()
+                    consume()
+                }
+            }
+            KeyEvent.KEYCODE_NUMPAD_7 -> {
+                if (typing || !settings.numpadMouse) false
+                else {
+                    if (event.repeatCount == 0) scrollToEdge(forward = false)
+                    consume()
+                }
+            }
+            KeyEvent.KEYCODE_NUMPAD_1 -> {
+                if (typing || !settings.numpadMouse) false
+                else {
+                    if (event.repeatCount == 0) scrollToEdge(forward = true)
+                    consume()
+                }
+            }
+            KeyEvent.KEYCODE_NUMPAD_9 -> {
+                if (typing || !settings.numpadMouse) false
+                else {
+                    if (shiftHeld) {
+                        if (event.repeatCount == 0) performHorizontalScroll(1f)
+                    } else {
+                        performScroll(1f)
+                    }
+                    consume()
+                }
+            }
+            KeyEvent.KEYCODE_NUMPAD_3 -> {
+                if (typing || !settings.numpadMouse) false
+                else {
+                    if (shiftHeld) {
+                        if (event.repeatCount == 0) performHorizontalScroll(-1f)
+                    } else {
+                        performScroll(-1f)
+                    }
+                    consume()
+                }
+            }
+            KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                if (typing || !settings.numpadMouse) false
+                else {
+                    if (event.repeatCount == 0) performClick()
+                    consume()
+                }
             }
             else -> false
         }
@@ -186,8 +454,10 @@ class ArrowCursorService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        gestureHandler.removeCallbacks(moveRunnable)
+        if (instance === this) instance = null
+        clearKeyState()
         gestureHandler.removeCallbacks(snapRunnable)
+        gestureHandler.removeCallbacks(restoreHandleRunnable)
         removeOverlayView()
         removeControlPanel()
         removePointerHandle()
@@ -203,7 +473,22 @@ class ArrowCursorService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun clearKeyState() {
+        svcCtrlDown = false
+        svcShiftDown = false
+        svcAltDown = false
+        consumedKeys.clear()
+        svcSpaceLongPressFired = false
+        gestureHandler.removeCallbacks(svcSpaceLongPressRunnable)
+        moveDirX = 0f
+        moveDirY = 0f
+        moveLoopRunning = false
+        gestureHandler.removeCallbacks(moveRunnable)
+    }
+
     override fun onUnbind(intent: Intent?): Boolean {
+        if (instance === this) instance = null
+        clearKeyState()
         removeOverlayView()
         removeControlPanel()
         removePointerHandle()
@@ -483,8 +768,14 @@ class ArrowCursorService : AccessibilityService() {
      * alone did not make Space-click work).
      */
     private val gestureHandler = Handler(Looper.getMainLooper())
+    private val restoreHandleRunnable = Runnable {
+        if (::settings.isInitialized && settings.cursorEnabled) {
+            addPointerHandle()
+        }
+    }
 
     private fun dispatchPointerGesture(gesture: GestureDescription, restoreAfterMs: Long) {
+        gestureHandler.removeCallbacks(restoreHandleRunnable)
         val hadHandle = handleAdded
         if (hadHandle) removePointerHandle()
         val doDispatch = {
@@ -502,17 +793,10 @@ class ArrowCursorService : AccessibilityService() {
             } else {
                 dispatchGesture(gesture, null, null)
             }
-            // Must return Unit: postDelayed needs a Runnable, and a
-            // () -> Boolean lambda is not one (CI #13).
             Unit
         }
         if (hadHandle) {
-            // The handle removal reaches the input dispatcher
-            // asynchronously; a short wait keeps the gesture from landing
-            // on our own handle. 60 ms is enough on this device and makes
-            // the tap/scroll feel noticeably quicker than 120 ms.
             gestureHandler.postDelayed(doDispatch, 60)
-            // Backup restore in case the gesture callback never fires.
             restoreHandleDelayed(60 + restoreAfterMs + 800)
         } else {
             doDispatch()
@@ -520,11 +804,8 @@ class ArrowCursorService : AccessibilityService() {
     }
 
     private fun restoreHandleDelayed(delayMs: Long) {
-        gestureHandler.postDelayed({
-            if (::settings.isInitialized && settings.cursorEnabled) {
-                addPointerHandle()
-            }
-        }, delayMs)
+        gestureHandler.removeCallbacks(restoreHandleRunnable)
+        gestureHandler.postDelayed(restoreHandleRunnable, delayMs)
     }
 
     /**
@@ -712,40 +993,61 @@ class ArrowCursorService : AccessibilityService() {
     private fun performHorizontalScroll(direction: Float) {
         // Scrolling cancels a pending snap, same as vertical scroll.
         cancelSnap()
+        // Launchers (Samsung One UI Home, Pixel Launcher, MIUI, ColorOS,
+        // Nova, etc.) often return true on Accessibility scroll actions
+        // without actually flipping pages. Swiping cleanly across the
+        // center (20% <-> 80%) works universally on every launcher.
+        if (isLauncherActive()) {
+            performPageSwipe(direction, durationMs = 220)
+            return
+        }
         val x = pointerScreenX()
         val y = pointerScreenY()
-        // Node scroll first (instant), but ONLY on a node that really
-        // scrolls sideways: on the app drawer the list under the
-        // pointer is a VERTICAL RecyclerView, and ACTION_SCROLL_FORWARD
-        // on it scrolls DOWN instead of sideways — so Shift+PgDn did
-        // nothing sideways in v1.0.18. With no sideways node, the
-        // horizontal fling below does it (home-screen pages, carousels).
         if (scrollNodeAt(x, y, forward = direction < 0f, horizontal = true)) return
-        // No sideways node found (the launcher's pager often exposes no
-        // sideways node at all). Fall back to a page swipe from the
-        // CENTRE of the screen, not from the pointer: a page change is a
-        // launcher-level gesture, and a swipe starting on an app icon
-        // reads as dragging that icon, while a swipe starting on the
-        // empty area below the grid (where the pointer often sits in the
-        // drawer) is outside the pager's touch area, so the launcher
-        // ignores it — that is why the drawer would not scroll sideways
-        // (user, 2026-11-28). The centre is always on the page content.
-        performPageSwipe(direction, durationMs = 200)
+        performPageSwipe(direction, durationMs = 220)
+    }
+
+    private fun isLauncherActive(): Boolean {
+        return try {
+            val root = rootInActiveWindow ?: return false
+            val pkg = root.packageName?.toString()?.lowercase() ?: ""
+            root.recycle()
+            pkg.contains("launcher") ||
+                pkg.contains("trebuchet") ||
+                pkg == "com.miui.home" ||
+                pkg.contains("lawnchair") ||
+                pkg.endsWith(".home")
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun realScreenSize(): Pair<Float, Float> {
+        val wm = windowManager
+        if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.currentWindowMetrics.bounds
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                return bounds.width().toFloat() to bounds.height().toFloat()
+            }
+        }
+        val metrics = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm?.defaultDisplay?.getRealMetrics(metrics)
+        val w = if (metrics.widthPixels > 0) metrics.widthPixels else resources.displayMetrics.widthPixels
+        val h = if (metrics.heightPixels > 0) metrics.heightPixels else resources.displayMetrics.heightPixels
+        return w.toFloat() to h.toFloat()
     }
 
     /**
-     * Swipe to change a page (home screen / app drawer), starting from
-     * the centre of the screen. See performHorizontalScroll for why the
-     * swipe must not start at the pointer. 60% of the width, 200 ms: a
-     * deliberate page change, not a tap and not an icon drag.
+     * Swipe to change a page (home screen / app drawer), spanning 20% <-> 80%
+     * across the screen middle so it never triggers Android's edge Back
+     * gesture (0..10% / 90..100%) on Gesture Navigation devices.
      */
-    private fun performPageSwipe(direction: Float, durationMs: Int = 200) {
-        val width = resources.displayMetrics.widthPixels.toFloat()
-        val height = resources.displayMetrics.heightPixels.toFloat()
-        val startX = width / 2f
-        val startY = height / 2f
-        val distance = width * 0.6f * direction
-        val endX = (startX + distance).coerceIn(0f, width)
+    private fun performPageSwipe(direction: Float, durationMs: Int = 220) {
+        val (width, height) = realScreenSize()
+        val startX = if (direction < 0f) width * 0.80f else width * 0.20f
+        val endX = if (direction < 0f) width * 0.20f else width * 0.80f
+        val startY = height * 0.45f
         val path = Path().apply {
             moveTo(startX, startY)
             lineTo(endX, startY)
@@ -753,14 +1055,13 @@ class ArrowCursorService : AccessibilityService() {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs.toLong()))
             .build()
-        dispatchPointerGesture(gesture, 250)
+        dispatchPointerGesture(gesture, 260)
     }
 
     private fun performSwipe(dx: Float, dy: Float, durationMs: Int = 300) {
         val x = pointerScreenX()
         val y = pointerScreenY()
-        val width = resources.displayMetrics.widthPixels.toFloat()
-        val height = resources.displayMetrics.heightPixels.toFloat()
+        val (width, height) = realScreenSize()
         val startX = x.coerceIn(120f, width - 120f)
         val startY = y.coerceIn(120f, height - 120f)
         val endX = (startX + dx).coerceIn(0f, width)
@@ -770,47 +1071,205 @@ class ArrowCursorService : AccessibilityService() {
             lineTo(endX, endY)
         }
         val gesture = GestureDescription.Builder()
-            // 300 ms by default: a smooth glide, not a fast fling — reads
-            // as a scroll, and the app has time to follow it.
-            // (durationMs is an Int; StrokeDescription takes a Long.)
             .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs.toLong()))
             .build()
         dispatchPointerGesture(gesture, 250)
     }
 
     /**
-     * Open the app drawer (Alt+D, user 2026-11-28). On Samsung One UI
-     * Home the drawer opens on an upward swipe; there is no key for it,
-     * and Ctrl+Down only scrolls (the launcher pager swallows it as a
-     * page change). So this dispatches a deliberate upward swipe from
-     * near the bottom of the screen (85% -> 15% of the height, 300 ms),
-     * starting at the screen centre — the gesture the launcher reads as
-     * "open the drawer". The pointer itself does not move.
+     * Open the app drawer (Alt+D). If currently inside another app, return
+     * to the Home screen first, then swipe upward across the middle workspace
+     * (72% -> 22%) so it stays clear of the bottom gesture bar, dock icons,
+     * and search widget on One UI, Pixel, MIUI, ColorOS, and AOSP launchers.
      */
     private fun performOpenDrawer() {
         cancelSnap()
-        val width = resources.displayMetrics.widthPixels.toFloat()
-        val height = resources.displayMetrics.heightPixels.toFloat()
-        val x = width / 2f
+        if (isLauncherActive()) {
+            swipeOpenDrawer()
+        } else {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            gestureHandler.postDelayed({ swipeOpenDrawer() }, 350L)
+        }
+    }
+
+    private fun swipeOpenDrawer() {
+        val (width, height) = realScreenSize()
+        val x = width * 0.5f
         val path = Path().apply {
-            moveTo(x, height * 0.85f)
-            lineTo(x, height * 0.15f)
+            moveTo(x, height * 0.72f)
+            lineTo(x, height * 0.22f)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 300L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 220L))
             .build()
-        dispatchPointerGesture(gesture, 250)
+        dispatchPointerGesture(gesture, 260)
     }
 
     private fun isTypingTargetFocused(): Boolean {
         return try {
             val root = rootInActiveWindow ?: return false
-            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
-            focused.isEditable ||
+            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focused == null) {
+                root.recycle()
+                return false
+            }
+            val typing = focused.isEditable ||
+                focused.inputType != 0 ||
                 (focused.className?.toString()?.contains("EditText") == true)
+            if (focused !== root) focused.recycle()
+            root.recycle()
+            typing
         } catch (e: Exception) {
             false
         }
+    }
+
+    /**
+     * Clicks a non-editable Send/Submit/Run button in the active window (e.g.
+     * Chrome web apps like AI Studio, WhatsApp, Messenger, Telegram).
+     * When [allowAnyPosition] is false (plain Enter while typing), only clicks
+     * if the pointer itself is on a clickable button OR the Send button sits
+     * near the focused input box (so Enter in an email/notes body still inserts
+     * a newline). When [allowAnyPosition] is true (Ctrl+Enter), searches the
+     * whole screen including top toolbars.
+     */
+    fun performSend(allowAnyPosition: Boolean): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val density = resources.displayMetrics.density
+        val px = pointerScreenX().toInt()
+        val py = pointerScreenY().toInt()
+
+        // 1. If the pointer is resting on a clickable non-editable button,
+        // click it directly (handles unlabeled web icon buttons too).
+        val underPointer = findClickableNodeAt(root, px, py)
+        if (underPointer != null) {
+            val isEditableTarget = underPointer.isEditable ||
+                underPointer.inputType != 0 ||
+                (underPointer.className?.toString()?.contains("EditText") == true)
+            if (!isEditableTarget) {
+                val ok = clickNodeOrTap(underPointer)
+                if (underPointer !== root) underPointer.recycle()
+                root.recycle()
+                if (ok) return true
+                return false
+            }
+            if (underPointer !== root) underPointer.recycle()
+        }
+
+        // 2. Locate the focused input box bounds for proximity matching.
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val focusedBounds = android.graphics.Rect()
+        val hasFocusBounds = focused != null && run {
+            focused.getBoundsInScreen(focusedBounds)
+            focusedBounds.width() > 0 && focusedBounds.height() > 0
+        }
+        if (focused != null && focused !== root) focused.recycle()
+
+        // 3. Walk clickable, enabled, visible non-editable nodes.
+        val candidates = ArrayList<Pair<AccessibilityNodeInfo, Int>>()
+        var fallbackUnlabeledRightNode: AccessibilityNodeInfo? = null
+        var fallbackRightEdge = Int.MIN_VALUE
+
+        val maxDistPx = (280 * density).toInt()
+        val sendRegex = Regex("""\b(send|submit|run|post)\b""")
+        val badKeywords = listOf(
+            "resend", "feedback", "cancel", "clear", "delete", "remove",
+            "close", "voice", "mic", "microphone", "dictate", "attach",
+            "add", "plus", "emoji", "sticker", "gif", "camera", "photo",
+            "gallery", "menu", "more", "option", "settings", "stop",
+            "pause", "copy", "share", "edit", "back", "undo", "redo",
+            "password", "visibility", "show", "hide",
+        )
+
+        fun walk(node: AccessibilityNodeInfo) {
+            val bounds = android.graphics.Rect()
+            node.getBoundsInScreen(bounds)
+            val editable = node.isEditable ||
+                node.inputType != 0 ||
+                (node.className?.toString()?.contains("EditText") == true)
+
+            if (!editable && node.isClickable && node.isEnabled && node.isVisibleToUser &&
+                bounds.width() > 0 && bounds.height() > 0
+            ) {
+                val text = node.text?.toString()?.trim()?.lowercase() ?: ""
+                val desc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
+                val resId = node.viewIdResourceName?.substringAfterLast('/')?.lowercase() ?: ""
+                val combined = "$text $desc $resId"
+                val hasBad = badKeywords.any { combined.contains(it) }
+
+                val nearFocus = !hasFocusBounds || (
+                    bounds.top <= focusedBounds.bottom + maxDistPx &&
+                        bounds.bottom >= focusedBounds.top - (80 * density).toInt()
+                    )
+
+                if (!hasBad && (allowAnyPosition || nearFocus)) {
+                    var score = 0
+                    if (text in listOf("send", "submit", "run", "post", "পাঠান", "সেন্ড", "প্রেরণ") ||
+                        desc in listOf("send", "send message", "send prompt", "submit", "run", "post", "পাঠান", "সেন্ড")
+                    ) {
+                        score += 100
+                    } else if (sendRegex.containsMatchIn(text) || sendRegex.containsMatchIn(desc)) {
+                        score += 70
+                    }
+                    if (resId.contains("send") || resId.contains("submit")) {
+                        score += 60
+                    }
+                    if (score > 0) {
+                        if (nearFocus) score += 20
+                        candidates.add(AccessibilityNodeInfo.obtain(node) to score)
+                    } else if (hasFocusBounds && text.isEmpty() && desc.isEmpty()) {
+                        // Unlabeled icon button inside/beside the right side of the input box
+                        val inBottomOrRight =
+                            bounds.centerX() > focusedBounds.centerX() &&
+                                bounds.top >= focusedBounds.top - (24 * density).toInt() &&
+                                bounds.bottom <= focusedBounds.bottom + (96 * density).toInt()
+                        if (inBottomOrRight && bounds.right > fallbackRightEdge) {
+                            fallbackUnlabeledRightNode?.recycle()
+                            fallbackUnlabeledRightNode = AccessibilityNodeInfo.obtain(node)
+                            fallbackRightEdge = bounds.right
+                        }
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child)
+                child.recycle()
+            }
+        }
+
+        walk(root)
+        root.recycle()
+
+        val best = candidates.maxByOrNull { it.second }?.first
+        val target = best ?: fallbackUnlabeledRightNode
+        val clicked = if (target != null) clickNodeOrTap(target) else false
+
+        for ((node, _) in candidates) {
+            if (node !== target) node.recycle()
+        }
+        if (fallbackUnlabeledRightNode != null && fallbackUnlabeledRightNode !== target) {
+            fallbackUnlabeledRightNode?.recycle()
+        }
+        target?.recycle()
+        return clicked
+    }
+
+    private fun clickNodeOrTap(node: AccessibilityNodeInfo): Boolean {
+        if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true
+        }
+        val bounds = android.graphics.Rect()
+        node.getBoundsInScreen(bounds)
+        if (bounds.width() <= 0 || bounds.height() <= 0) return false
+        val path = Path().apply {
+            moveTo(bounds.centerX().toFloat(), bounds.centerY().toFloat())
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 50))
+            .build()
+        dispatchPointerGesture(gesture, 150)
+        return true
     }
 
     private fun sendKeyTest(name: String) {
@@ -861,6 +1320,7 @@ class ArrowCursorService : AccessibilityService() {
             addPointerHandle()
             if (settings.showControlPanel) addControlPanel() else removeControlPanel()
         } else {
+            clearKeyState()
             removeOverlayView()
             removeControlPanel()
             removePointerHandle()
@@ -1075,6 +1535,19 @@ class ArrowCursorService : AccessibilityService() {
     }
 
     companion object {
+        @Volatile
+        private var instance: ArrowCursorService? = null
+
+        fun triggerSendFromIme(allowAnyPosition: Boolean): Boolean {
+            return instance?.performSend(allowAnyPosition) ?: false
+        }
+
+        fun triggerClickAtPointer(): Boolean {
+            val svc = instance ?: return false
+            svc.performClick()
+            return true
+        }
+
         const val ACTION_KEY_TEST = "com.farid.arrowcursor.KEY_TEST"
         const val EXTRA_KEY_NAME = "key_name"
         const val ACTION_POINTER_COMMAND = "com.farid.arrowcursor.POINTER_COMMAND"

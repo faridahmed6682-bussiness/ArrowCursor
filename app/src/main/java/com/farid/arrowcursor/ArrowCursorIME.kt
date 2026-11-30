@@ -77,6 +77,7 @@ class ArrowCursorIME : InputMethodService() {
     private var ctrlDown = false
     private var shiftDown = false
     private var altDown = false
+    private var imeConsumedEnter = false
     // True while a Shift tap could still become a click: set on Shift
     // key-down, cleared if any other key is pressed while Shift is held
     // (Shift is then a modifier, not a tap) or on Shift key-up.
@@ -98,6 +99,7 @@ class ArrowCursorIME : InputMethodService() {
         super.onStartInput(attribute, restarting)
         pendingPreKar = null
         pendingPreKarAfterHasant = false
+        imeConsumedEnter = false
     }
 
     override fun onFinishInput() {
@@ -110,6 +112,7 @@ class ArrowCursorIME : InputMethodService() {
         ctrlDown = false
         shiftDown = false
         altDown = false
+        imeConsumedEnter = false
         shiftTapCandidate = false
         // Safety: if Space was held when the input session ended, its
         // key-up may never arrive — drop the pending long-press so it
@@ -207,7 +210,9 @@ class ArrowCursorIME : InputMethodService() {
         if ((event.isAltPressed || altDown) && !(event.isShiftPressed || shiftDown) &&
             keyCode == KeyEvent.KEYCODE_D && !typing
         ) {
-            sendCommand("openDrawer")
+            if (event.repeatCount == 0) {
+                sendCommand("openDrawer")
+            }
             return true
         }
         // Step sizes: plain arrow = normal step, Shift+arrow = fine
@@ -230,7 +235,7 @@ class ArrowCursorIME : InputMethodService() {
             when (action) {
                 "scroll" -> {
                     if (dirY != 0f) sendCommand("scroll", direction = -dirY)
-                    else sendCommand("hscroll", direction = -dirX)
+                    else if (repeatCount == 0) sendCommand("hscroll", direction = -dirX)
                 }
                 "fine" -> {
                     if (settings.glideEnabled) {
@@ -279,9 +284,11 @@ class ArrowCursorIME : InputMethodService() {
                 keyCode == KeyEvent.KEYCODE_NUMPAD_4 ||
                 keyCode == KeyEvent.KEYCODE_NUMPAD_6
             )
+        val isCtrlEnter = (event.isCtrlPressed || ctrlDown) && typing &&
+            (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
         // Never swallow system shortcuts (Ctrl+Space switches keyboards,
         // Ctrl+C/V copy/paste, ...).
-        if (((event.isCtrlPressed || ctrlDown) || event.isMetaPressed) && !isCtrlArrow) {
+        if (((event.isCtrlPressed || ctrlDown) || event.isMetaPressed) && !isCtrlArrow && !isCtrlEnter) {
             return super.onKeyDown(keyCode, event)
         }
         // Diagnostic: report Space/Enter receipt to the Home screen, so
@@ -382,51 +389,90 @@ class ArrowCursorIME : InputMethodService() {
                 if (typing) {
                     flushPendingPreKar()
                     super.onKeyDown(keyCode, event)
-                } else if (event.repeatCount == 0) {
-                    // Do NOT click yet: a quick tap clicks on key-UP, a
-                    // hold past 500 ms long-presses instead. Scheduling
-                    // only on the first down (repeats while held do
-                    // nothing — the long-press is already scheduled).
-                    spaceLongPressFired = false
-                    keyHandler.postDelayed(
-                        spaceLongPressRunnable,
-                        LONG_PRESS_TIMEOUT_MS,
-                    )
+                } else if (settings.clickKey == "space" || settings.clickKey == "both") {
+                    if (event.repeatCount == 0) {
+                        // Do NOT click yet: a quick tap clicks on key-UP, a
+                        // hold past 500 ms long-presses instead.
+                        spaceLongPressFired = false
+                        keyHandler.postDelayed(
+                            spaceLongPressRunnable,
+                            LONG_PRESS_TIMEOUT_MS,
+                        )
+                    }
                     true
                 } else {
-                    true
+                    super.onKeyDown(keyCode, event)
                 }
             }
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_CENTER -> {
                 if (typing) {
                     flushPendingPreKar()
-                    // Enter = send (user, 2026-11-28): after typing, Enter
-                    // should do the send button's job in any app. Try the
-                    // send editor action first — messaging apps handle it
-                    // and send the message. Shift+Enter is a newline
-                    // (computer behaviour), so it skips the send. If the
-                    // app does not handle send, fall back to the field's
-                    // normal Enter behaviour (newline / its own action).
                     val shiftHeld = event.isShiftPressed || shiftDown
+                    val ctrlHeld = event.isCtrlPressed || ctrlDown
+                    val altHeld = event.isAltPressed || altDown
                     val ic = currentInputConnection
-                    val sent = !shiftHeld &&
-                        ic?.performEditorAction(EditorInfo.IME_ACTION_SEND) == true
-                    if (!sent) {
-                        super.onKeyDown(keyCode, event)
+
+                    if (altHeld && !shiftHeld && !ctrlHeld) {
+                        if (event.repeatCount == 0 && !ArrowCursorService.triggerClickAtPointer()) {
+                            sendCommand("click")
+                        }
+                        imeConsumedEnter = true
+                        return true
                     }
+
+                    if (ctrlHeld && !shiftHeld && !altHeld) {
+                        if (event.repeatCount == 0) {
+                            val ok = ArrowCursorService.triggerSendFromIme(allowAnyPosition = true) ||
+                                ic?.performEditorAction(EditorInfo.IME_ACTION_SEND) == true
+                            if (!ok) {
+                                sendCommand("click")
+                            }
+                        }
+                        imeConsumedEnter = true
+                        return true
+                    }
+
+                    if (!shiftHeld) {
+                        val info = currentInputEditorInfo
+                        val imeAction = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+                        val noEnterAction = ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+                        val multiLine = ((info?.inputType ?: 0) and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+                        val explicitAction = when (imeAction) {
+                            EditorInfo.IME_ACTION_SEND,
+                            EditorInfo.IME_ACTION_SEARCH,
+                            EditorInfo.IME_ACTION_GO,
+                            -> if (!noEnterAction) imeAction else 0
+                            EditorInfo.IME_ACTION_DONE -> if (!multiLine && !noEnterAction) imeAction else 0
+                            else -> 0
+                        }
+                        if (explicitAction != 0 && ic?.performEditorAction(explicitAction) == true) {
+                            imeConsumedEnter = true
+                            return true
+                        }
+                        if (event.repeatCount == 0 && ArrowCursorService.triggerSendFromIme(allowAnyPosition = false)) {
+                            imeConsumedEnter = true
+                            return true
+                        }
+                        if (imeConsumedEnter) {
+                            return true
+                        }
+                    }
+
+                    imeConsumedEnter = false
+                    super.onKeyDown(keyCode, event)
+                    true
+                } else if (settings.clickKey == "enter" || settings.clickKey == "both") {
+                    if (event.repeatCount == 0) sendCommand("click")
                     true
                 } else {
-                    sendCommand("click")
-                    true
+                    super.onKeyDown(keyCode, event)
                 }
             }
             KeyEvent.KEYCODE_PAGE_UP -> {
                 pendingPreKar = null
                 pendingPreKarAfterHasant = false
-                // Shift+PgUp = scroll sideways (left), like Shift+wheel
-                // on a computer. Plain PgUp = scroll up.
                 if ((event.isShiftPressed || shiftDown)) {
-                    sendCommand("hscroll", direction = 1f)
+                    if (event.repeatCount == 0) sendCommand("hscroll", direction = 1f)
                 } else {
                     sendCommand("scroll", direction = 1f)
                 }
@@ -435,10 +481,8 @@ class ArrowCursorIME : InputMethodService() {
             KeyEvent.KEYCODE_PAGE_DOWN -> {
                 pendingPreKar = null
                 pendingPreKarAfterHasant = false
-                // Shift+PgDn = scroll sideways (right). Plain PgDn =
-                // scroll down.
                 if ((event.isShiftPressed || shiftDown)) {
-                    sendCommand("hscroll", direction = -1f)
+                    if (event.repeatCount == 0) sendCommand("hscroll", direction = -1f)
                 } else {
                     sendCommand("scroll", direction = -1f)
                 }
@@ -658,7 +702,7 @@ class ArrowCursorIME : InputMethodService() {
                 if (isTextFieldFocused() || !settings.numpadMouse) super.onKeyUp(keyCode, event) else true
             }
             KeyEvent.KEYCODE_SPACE -> {
-                if (isTextFieldFocused()) {
+                if (isTextFieldFocused() || (settings.clickKey != "space" && settings.clickKey != "both")) {
                     super.onKeyUp(keyCode, event)
                 } else {
                     // Short tap = click (the long-press, if it fired,
@@ -670,7 +714,10 @@ class ArrowCursorIME : InputMethodService() {
             }
             KeyEvent.KEYCODE_ENTER,
             KeyEvent.KEYCODE_DPAD_CENTER -> {
-                if (isTextFieldFocused()) {
+                if (imeConsumedEnter) {
+                    imeConsumedEnter = false
+                    true
+                } else if (isTextFieldFocused() || (settings.clickKey != "enter" && settings.clickKey != "both")) {
                     super.onKeyUp(keyCode, event)
                 } else {
                     true
@@ -841,8 +888,11 @@ class ArrowCursorIME : InputMethodService() {
 
     private fun isTextFieldFocused(): Boolean {
         val info = currentInputEditorInfo ?: return false
-        return (info.inputType and InputType.TYPE_MASK_CLASS) ==
-            InputType.TYPE_CLASS_TEXT
+        val inputClass = info.inputType and InputType.TYPE_MASK_CLASS
+        return inputClass == InputType.TYPE_CLASS_TEXT ||
+            inputClass == InputType.TYPE_CLASS_NUMBER ||
+            inputClass == InputType.TYPE_CLASS_PHONE ||
+            inputClass == InputType.TYPE_CLASS_DATETIME
     }
 
     private fun sendCommand(

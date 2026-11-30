@@ -38,6 +38,8 @@ class KeyMapFragment : Fragment(R.layout.fragment_keymap) {
             "Space (hold 0.5 s)" to getString(R.string.keymap_long_press),
             "Enter" to getString(R.string.keymap_click),
             "Enter (while typing)" to getString(R.string.keymap_send),
+            "Ctrl + Enter" to getString(R.string.keymap_send),
+            "Alt + Enter" to getString(R.string.keymap_click_while_typing),
             "Shift (tap alone)" to getString(R.string.keymap_click),
             "PgUp / PgDn" to getString(R.string.keymap_scroll_up_down),
             "Shift + PgUp / PgDn" to getString(R.string.keymap_scroll_sideways),
